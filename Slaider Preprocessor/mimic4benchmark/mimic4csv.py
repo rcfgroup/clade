@@ -1,6 +1,8 @@
 """
 Reviewed on Sat October 18 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 This code defines a number of methods used to load the raw csv files from MIMIC-IV dataset and store them in specialized dataframes.
@@ -62,11 +64,13 @@ def read_patients_table(path):
     except Exception as e:
         raise ValueError(f"read_patients_table(): Failed to parse date of death column: {e}")
     
-    # Optional: Basic data validation
-    if pats['subject_id'].isna().any():
-        print("Warning from read_patients_table(): Missing subject_ids found")
+    # Basic data validation: remove entries with no patient ID
+    pats = pats[~pats['subject_id'].isna()]
+
+    # Change the age header name
+    pats = pats.rename(columns={'anchor_age': 'age'})
     
-    print(f"Successfully loaded {len(pats)} patient records")
+    print(f"INFO: Successfully loaded {len(pats)} patient records from MIMIC-IV")
     return pats
 
 
@@ -84,6 +88,9 @@ def read_admissions_table(path):
             - admittime: Admission datetime
             - dischtime: Discharge datetime  
             - deathtime: Death datetime (if occurred during admission)
+            - insurance: Patient insurance type (indicator of wealth)
+            - language: Patient language (indicator of communication quality and socio-economic background)
+            - marital status: Shows the magnitude of family support.
             - race: Patient ethnicity
             
     Raises:
@@ -91,7 +98,8 @@ def read_admissions_table(path):
         KeyError: If required columns are missing
         ValueError: If datetime conversion fails
     """
-    required_columns = ['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime', 'race']
+    required_columns = ['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime', 'insurance', 'language', 
+        'marital_status', 'race']
     
     try:
         # Read only necessary columns for efficiency
@@ -115,15 +123,12 @@ def read_admissions_table(path):
             admits[col] = pd.to_datetime(admits[col])
         except Exception as e:
             raise ValueError(f"read_admissions_table(): Failed to parse {col} column: {e}")
+
+    # Filter out missing and illogical dates
+    admits = admits[admits['admittime'].notnull() & admits['dischtime'].notnull() & (admits['admittime']<=admits['dischtime'])]
     
     # Data quality checks and logging
-    print(f"Successfully loaded {len(admits)} admission records")
-    
-    # Log some basic statistics
-    print(f"  - Admissions span: {admits.admittime.min()} to {admits.admittime.max()}")
-    print(f"  - Deaths during admission: {admits.deathtime.notna().sum()}")
-    print(f"  - Number of unique patients: {admits.subject_id.nunique()}")
-    print(f"  - Number of unique ethnicities: {admits.race.nunique()}")
+    print(f"INFO: Successfully loaded {len(admits)} admission records from MIMIC-IV")
     
     return admits
 
@@ -149,7 +154,7 @@ def read_icustays_table(path):
         raise FileNotFoundError(f"read_icustays_table(): ICU stays file not found: {path}")
     
     # Check if required datetime columns exist
-    required_columns = ['intime', 'outtime']
+    required_columns = ['subject_id', 'hadm_id', 'stay_id', 'intime', 'outtime', 'los']
     missing_columns = [col for col in required_columns if col not in stays.columns]
     if missing_columns:
         raise KeyError(f"read_icustays_table(): Missing required datetime columns: {missing_columns}")
@@ -162,12 +167,12 @@ def read_icustays_table(path):
         raise ValueError(f"read_icustays_table(): Failed to convert datetime columns: {e}")
 
     # Data quality checks and logging
-    print(f"Successfully loaded ICU stay records")
+    stays = stays[(stays['intime'].notnull()) & (stays['outtime'].notnull()) & (stays['intime']<=stays['outtime'])]
+    print(f"INFO: Successfully loaded {stays.stay_id.unique().shape[0]} ICU stay records from csv files:")
     
     # Log some basic statistics
-    print(f"  - Number of stays: {stays.stay_id.unique().shape[0]}")
-    print(f"  - Number of hospital admissions: {stays.hadm_id.unique().shape[0]}")
-    print(f"  - Number of patients: {stays.subject_id.unique().shape[0]}")
+    print(f"  - Number of original ICU hospital admissions: {stays.hadm_id.unique().shape[0]}")
+    print(f"  - Number of original ICU patients: {stays.subject_id.unique().shape[0]}")
     
     return stays
 
@@ -446,18 +451,16 @@ def remove_icustays_with_transfers(stays):
     transferred_count = original_count - filtered_count
     
     # Report filtering results
-    print(f"ICU stays filtering results:")
-    print(f"  - Original stays: {original_count}")
-    print(f"  - Transfers removed: {transferred_count} ({transferred_count/original_count*100:.1f}%)")
-    print(f"  - Remaining stays: {filtered_count} ({filtered_count/original_count*100:.1f}%)")
+    print(f"INFO: ICU stays filtering results (1 stay only allowed):")
     
     # Select and return only the essential columns for analysis
     # We keep 'last_careunit' since it represents the unit for the entire stay
     result_columns = ['subject_id', 'hadm_id', 'stay_id', 'last_careunit', 'intime', 'outtime', 'los']
     result = same_unit_stays[result_columns]
 
-    print(f"  - Number of hospital admissions after filtering: {result.hadm_id.unique().shape[0]}")
-    print(f"  - Number of patients/subject IDs after filtering: {result.subject_id.unique().shape[0]}")
+    print(f"  - Number of filtered single ICU stays: {results.stay_id.unique().shape[0]}")
+    print(f"  - Number of filtered single ICU hospital admissions: {result.hadm_id.unique().shape[0]}")
+    print(f"  - Number of filtered single ICU patients: {result.subject_id.unique().shape[0]}")
     
     return result
 
@@ -507,64 +510,65 @@ def merge_on_subject_admission(table1, table2):
     return table1.merge(table2, how='inner', on=['subject_id', 'hadm_id'])
 
 
-def add_age_to_icustays(stays):
+def filter_icustays_on_age(stays, min_age=16, max_age=120):
     """
-    Adds age column to ICU stays dataframe with robust data validation and error handling.
+    Filters ICU stays based on patient age range.
+    
+    Commonly used to:
+    - Restrict to adult population (min_age=16)
+    - Study geriatric patients (min_age=65)
+    - Focus on specific age groups for clinical research
 
     Args:
-        stays (DataFrame): ICU stays data containing anchor_age column.
+        stays (DataFrame): ICU stays data containing age column.
+        min_age (float): Minimum age in years to include.
+        max_age (float): Maximum age in years to include.
 
     Returns:
-        DataFrame: ICU stays with added 'age' column, with invalid ages handled appropriately.
+        DataFrame: Filtered ICU stays containing only patients within age criteria.
 
     Raises:
-        KeyError: If required 'anchor_age' column is missing.
-        ValueError: If age data contains implausible values that cannot be reasonably handled.
+        KeyError: If 'age' column is missing.
+        ValueError: If min_age > max_age or ages are negative.
 
     Reviewer:
         Samer A. Mohamed.
     """
     
+    # Validate input parameters
+    if min_age > max_age:
+        raise ValueError(f"filter_icustays_on_age(): min_age ({min_age}) cannot be greater than max_age ({max_age})")
+    
+    if min_age < 0 or max_age < 0:
+        raise ValueError("filter_icustays_on_age(): Age values cannot be negative")
+    
     # Validate that required column exists
-    if 'anchor_age' not in stays.columns:
-        raise KeyError("add_age_to_icustays(): Required column 'anchor_age' not found in ICU stays data")
+    if 'age' not in stays.columns:
+        raise KeyError("add_age_to_icustays(): Required column 'age' not found in ICU stays data")
     
-    # Create age column from anchor_age
-    # anchor_age typically represents patient age at hospital admission or ICU entry
-    stays['age'] = stays['anchor_age']
-    
-    # Report initial age statistics for data quality assessment
+    # Store original statistics for reporting
     original_count = len(stays)
-    negative_ages = (stays['age'] < 0).sum()
-    extreme_ages = (stays['age'] > 120).sum()
+    original_age_range = (stays['age'].min(), stays['age'].max())
     
-    print(f"Age data quality report:")
-    print(f"  - Total hospital stays: {original_count}")
-    print(f"  - Negative ages: {negative_ages} ({negative_ages/original_count*100:.2f}%)")
-    print(f"  - Ages > 120: {extreme_ages} ({extreme_ages/original_count*100:.2f}%)")
+    # Filter stays based on age criteria
+    age_mask = (~stays['age'].isna()) & (stays['age'] >= min_age) & (stays['age'] <= max_age)
+    filtered_stays = stays[age_mask]
+
+    # Data quality checks and logging
+    print(f"INFO: Successfully filtered hospital admissions based on patient's age")
     
-    # Handle invalid negative ages
-    # Negative ages typically indicate data quality issues or de-identification artifacts
-    # Capping at 90 is a conservative approach used in clinical research
-    if negative_ages > 0:
-        stays.loc[stays['age'] < 0, 'age'] = 90
+    # Log some basic statistics
+    print(f"INFO: Age limiting report ({min_age}:{max_age}):")
+    print(f"  - Number of age-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
+    print(f"  - Age-filtered ICU hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Age-filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
     
-    # Handle extreme positive ages (optional additional validation)
-    if extreme_ages > 0:
-        print(f"  - Warning from add_age_to_icustays(): {extreme_ages} patients with age > 120 years")
-        # Consider additional validation for extreme positive ages
-    
-    # Validate that we have reasonable age data after correction
-    if stays['age'].isna().any():
-        missing_ages = stays['age'].isna().sum()
-        print(f"  - Warning from add_age_to_icustays(): {missing_ages} patients with missing age data")
-    
-    return stays
+    return filtered_stays
 
 
-def add_inhospital_mortality_to_icustays(stays):
+def add_inhospital_mortality_to_icustays(stays, post_duration):
     """
-    Identifies patients who died during hospital admission using multiple death indicators.
+    Identifies patients who died during hospital admission (or shortly after) using multiple death indicators.
     
     Uses both date of death (DOD) and hospital-recorded death time to capture 
     in-hospital mortality events that occurred between admission and discharge.
@@ -575,6 +579,7 @@ def add_inhospital_mortality_to_icustays(stays):
             - dischtime: Hospital discharge datetime  
             - dod: Date of death (may be null)
             - deathtime: Hospital-recorded death datetime (may be null)
+        post_duration (int): Post-discharge mortality window in days
 
     Returns:
         DataFrame: ICU stays with added mortality_inhospital flag (1=died, 0=survived).
@@ -599,16 +604,16 @@ def add_inhospital_mortality_to_icustays(stays):
             raise ValueError(f"add_inhospital_mortality_to_icustays(): Column '{col}' must be datetime type")
     
     # Method 1: Check death using official date of death (DOD)
-    # Patient died in hospital if DOD exists and falls within admission period
+    # Patient died in hospital if DOD exists and falls within admission period (or shortly after)
     death_by_dod = (stays['dod'].notnull() & 
                    (stays['admittime'] <= stays['dod']) & 
-                   (stays['dischtime'] >= stays['dod']))
+                   (stays['dischtime']+pd.Timedelta(days=post_duration) >= stays['dod']))
     
     # Method 2: Check death using hospital-recorded death time
     # Some deaths may be recorded in hospital system but not in DOD
     death_by_deathtime = (stays['deathtime'].notnull() & 
                          (stays['admittime'] <= stays['deathtime']) & 
-                         (stays['dischtime'] >= stays['deathtime']))
+                         (stays['dischtime']+pd.Timedelta(days=post_duration) >= stays['deathtime']))
     
     # Combine both methods - patient died if either condition is true
     in_hospital_mortality = death_by_dod | death_by_deathtime
@@ -620,9 +625,9 @@ def add_inhospital_mortality_to_icustays(stays):
     return stays
 
 
-def add_inunit_mortality_to_icustays(stays):
+def add_inunit_mortality_to_icustays(stays, post_duration):
     """
-    Identifies patients who died during their ICU stay using multiple death indicators.
+    Identifies patients who died during or shortly after their ICU stay using multiple death indicators.
     
     Uses both date of death (DOD) and hospital-recorded death time to capture 
     mortality events that occurred specifically between ICU admission and discharge.
@@ -634,6 +639,7 @@ def add_inunit_mortality_to_icustays(stays):
             - outtime: ICU discharge datetime  
             - dod: Date of death (may be null)
             - deathtime: Hospital-recorded death datetime (may be null)
+        post_duration (int): Post-discharge mortality window in days
 
     Returns:
         DataFrame: ICU stays with added mortality_inunit flag (1=died in ICU, 0=survived ICU).
@@ -661,15 +667,15 @@ def add_inunit_mortality_to_icustays(stays):
     # Patient died in ICU if DOD exists and falls within ICU stay period
     death_by_dod = (stays['dod'].notnull() & 
                    (stays['intime'] <= stays['dod']) & 
-                   (stays['outtime'] >= stays['dod']))
+                   (stays['outtime']+pd.Timedelta(days=post_duration) >= stays['dod']))
     
     # Method 2: Check death using hospital-recorded death time
     # Some ICU deaths may be recorded in hospital system but not in DOD
     death_by_deathtime = (stays['deathtime'].notnull() & 
                          (stays['intime'] <= stays['deathtime']) & 
-                         (stays['outtime'] >= stays['deathtime']))
+                         (stays['outtime']+pd.Timedelta(days=post_duration) >= stays['deathtime']))
     
-    # Combine both methods - patient died in ICU if either condition is true
+    # Combine both methods - patient died in ICU (or shortly after) if either condition is true
     in_unit_mortality = death_by_dod | death_by_deathtime
     
     # Convert boolean results to integer (1 for ICU death, 0 for ICU survival)
@@ -677,6 +683,56 @@ def add_inunit_mortality_to_icustays(stays):
     stays['mortality_inunit'] = in_unit_mortality.astype(int)
     
     return stays
+
+def filter_hosp_stay_duration(stays, min_duration_hrs, max_duration_days):
+    """
+    Filter out hospital stays lasting more than a specific duration.
+    
+    Uses hospital-recorded admit time and disch time to filter stays.
+
+    Args:
+        stays (DataFrame): ICU stays data containing:
+            - admittime: Hospital admission datetime
+            - dischtime: Hospital discharge datetime  
+        min_duration_hrs (int): Min stay duration in hours
+        max_duration_days (int): Max. stay duration in days
+
+    Returns:
+        DataFrame: ICU stays with filtered stays.
+
+    Raises:
+        KeyError: If required time columns are missing.
+        ValueError: If datetime columns cannot be compared properly.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    
+    # Validate required columns exist
+    required_columns = ['admittime', 'dischtime']
+    missing_columns = [col for col in required_columns if col not in stays.columns]
+    if missing_columns:
+        raise KeyError(f"filter_hosp_stay_duration(): Missing required time columns: {missing_columns}")
+    
+    # Ensure datetime columns are properly formatted
+    for col in required_columns:
+        if not pd.api.types.is_datetime64_any_dtype(stays[col]):
+            raise ValueError(f"Column '{col}' must be datetime type")
+    
+    # Remove stays the do not lie within hospital stay limits
+    duration_hours = (stays['dischtime'] - stays['admittime']).dt.total_seconds() / 3600
+    filtered_stays = stays[(duration_hours <= max_duration_days*24.0) & \
+        (duration_hours > min_duration_hrs)]
+
+    # Data quality checks and logging
+    print(f"INFO: Successfully filtered hospital admissions based on ICU duration")
+    
+    # Log some basic statistics
+    print(f"  - Number of duration-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
+    print(f"  - Number of duration-filtered ICU hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Number of duration-filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
+    
+    return filtered_stays
 
 
 def filter_admissions_on_nb_icustays(stays, min_nb_stays=1, max_nb_stays=1):
@@ -729,69 +785,15 @@ def filter_admissions_on_nb_icustays(stays, min_nb_stays=1, max_nb_stays=1):
     filtered_stays = stays.merge(valid_admissions, on='hadm_id', how='inner')
 
     # Data quality checks and logging
-    print(f"Successfully filtered hospital admissions based on number of ICU stays")
+    print(f"INFO: Successfully filtered hospital admissions based on number of ICU stays per admission")
     
     # Log some basic statistics
-    print(f"  - Number of stays: {filtered_stays.stay_id.unique().shape[0]}")
-    print(f"  - Number of hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
-    print(f"  - Number of patients: {filtered_stays.subject_id.unique().shape[0]}")
+    print(f"  - Number of filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
+    print(f"  - Number of filtered ICU hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Number of filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
     
     return filtered_stays
 
-
-def filter_icustays_on_age(stays, min_age=18, max_age=np.inf):
-    """
-    Filters ICU stays based on patient age range.
-    
-    Commonly used to:
-    - Restrict to adult population (min_age=18)
-    - Study geriatric patients (min_age=65)
-    - Focus on specific age groups for clinical research
-
-    Args:
-        stays (DataFrame): ICU stays data containing age column.
-        min_age (float): Minimum age in years to include.
-        max_age (float): Maximum age in years to include.
-
-    Returns:
-        DataFrame: Filtered ICU stays containing only patients within age criteria.
-
-    Raises:
-        KeyError: If 'age' column is missing.
-        ValueError: If min_age > max_age or ages are negative.
-
-    Reviewer:
-        Samer A. Mohamed.
-    """
-    
-    # Validate input parameters
-    if min_age > max_age:
-        raise ValueError(f"filter_icustays_on_age(): min_age ({min_age}) cannot be greater than max_age ({max_age})")
-    
-    if min_age < 0 or max_age < 0:
-        raise ValueError("filter_icustays_on_age(): Age values cannot be negative")
-    
-    # Validate required column exists
-    if 'age' not in stays.columns:
-        raise KeyError("filter_icustays_on_age(): Missing required column: 'age'")
-    
-    # Store original statistics for reporting
-    original_count = len(stays)
-    original_age_range = (stays['age'].min(), stays['age'].max())
-    
-    # Filter stays based on age criteria
-    age_mask = (stays['age'] >= min_age) & (stays['age'] <= max_age)
-    filtered_stays = stays[age_mask]
-
-    # Data quality checks and logging
-    print(f"Successfully filtered hospital admissions based on patient's age")
-    
-    # Log some basic statistics
-    print(f"  - Number of stays: {filtered_stays.stay_id.unique().shape[0]}")
-    print(f"  - Number of hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
-    print(f"  - Number of patients: {filtered_stays.subject_id.unique().shape[0]}")
-    
-    return filtered_stays
 
 def filter_diagnoses_on_stays(diagnoses, stays):
     """
@@ -819,6 +821,67 @@ def filter_diagnoses_on_stays(diagnoses, stays):
                                         right_on=['subject_id', 'hadm_id'])
     
     return filtered_diagnoses
+
+def filter_stays_on_diagnoses(stays, diagnoses):
+    """
+    Stays filtering function: Filters stays to include only those associated with diagnoses.
+
+    Args:
+        stays (DataFrame): ICU stays data containing subject_id, hadm_id, and stay_id columns.
+        diagnoses (DataFrame): Patient diagnoses data containing subject_id and hadm_id columns.
+
+    Returns:
+        DataFrame: Filtered stays containing only ICU stays with specific diagnoses.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    
+    # Perform inner join to keep only stays that match diagnoses
+    filtered_stays = stays.merge(diagnoses, how='inner',
+                                        left_on=['subject_id', 'hadm_id'], 
+                                        right_on=['subject_id', 'hadm_id'])
+
+    # Data quality checks and logging
+    print(f"INFO: Successfully filtered hospital admissions based on particular diagnoses")
+    
+    # Log some basic statistics
+    print(f"  - Number of diagnosis-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
+    print(f"  - Number of diagnosis-filtered ICU hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Number of diagnosis-filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
+    
+    return filtered_stays
+
+
+def filter_respiratory_diagnoses(diagnoses):
+    """
+    Diagnosis filtering function: Filters diagnoses to include only respiratory.
+
+    Args:
+        diagnoses (DataFrame): Patient diagnoses data containing subject_id and hadm_id columns.
+
+    Returns:
+        DataFrame: Filtered diagnoses containing only diagnoses from patients with respiratory conditions.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+
+    # ICD-10 codes (MIMIC-IV uses ICD-10)
+    icd10_patterns = ['J12', 'J13', 'J14', 'J15', 'J16', 'J17', 'J18', 'J69']
+    
+    # ICD-9 codes (for older data or cross-referencing)
+    icd9_patterns = ['480', '481', '482', '483', '485', '486', '507']
+    
+    # Filter for respiratory diagnoses
+    diagnoses['icd_code'] = diagnoses['icd_code'].str.strip().str.upper()
+    respiratory_mask = (diagnoses['icd_code'].notna() & (
+            diagnoses['icd_code'].str.startswith(tuple(icd10_patterns)) |
+            diagnoses['icd_code'].str.startswith(tuple(icd9_patterns))
+        )
+    )
+    
+    return diagnoses[respiratory_mask]
 
 
 def break_up_stays_by_subject(stays, output_path, subjects=None):
@@ -874,7 +937,7 @@ def break_up_stays_by_subject(stays, output_path, subjects=None):
         print("Warning from break_up_stays_by_subject(): No subjects to process")
         return
     
-    print(f"Partitioning ICU stays by subject:")
+    print(f"INFO: Partitioning ICU stays by subject:")
     print(f"  - Total subjects to process: {total_subjects}")
     print(f"  - Output directory: {output_path}")
     
@@ -953,7 +1016,7 @@ def break_up_diagnoses_by_subject(diagnoses, output_path, subjects=None):
         print("Warning from break_up_diagnoses_by_subject(): No subjects to process")
         return
     
-    print(f"Partitioning diagnoses by subject:")
+    print(f"INFO: Partitioning diagnoses by subject:")
     print(f"  - Total subjects to process: {total_subjects}")
     print(f"  - Output directory: {output_path}")
     

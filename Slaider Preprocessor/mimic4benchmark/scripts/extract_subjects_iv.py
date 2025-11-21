@@ -1,6 +1,8 @@
 """
 Reviewed on Sun October 19 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 This code extracts subject data from raw MIMIC-IV dataset files and converts it into a usable format.
@@ -71,34 +73,23 @@ admits = read_admissions_table(f'{args.mimic4_path}/hosp/admissions.csv')
 # Read the ICU stays table
 stays = read_icustays_table(f'{args.mimic4_path}/icu/icustays.csv')
 
-#if args.verbose:
-
-# Filter to get patients who spent their entire ICU stay in a single unit
-stays = remove_icustays_with_transfers(stays)
-
 # Merge the data from ICU stay and hospital admission tables, given same patient and same hospital admission ID for each merged row
 stays = merge_on_subject_admission(stays, admits)
 
 # Merge the data from the last step with the data from the patients' table, given same patient ID for each merged row
 stays = merge_on_subject(stays, patients)
 
-# Filter the stays s.t. each hosptial admission has 1 stay (remove all admissions with more than one stay)
-stays = filter_admissions_on_nb_icustays(stays)
-
-# Adjust patients' age in ICU stays to avoid unrealistic recorded ages
-stays = add_age_to_icustays(stays)
-
-# Identify patients who died in ICU and those who did not by assigning a mortality label (true or false)
-stays = add_inunit_mortality_to_icustays(stays)
-
-# Identify patients who died in Hospital and those who did not by assigning another mortality label (true or false)
-stays = add_inhospital_mortality_to_icustays(stays)
+# Filter the stays to obtain only those associated with hospital stays not exceeding a threshold
+stays = filter_hosp_stay_duration(stays, min_duration_hrs=4, max_duration_days=10)
 
 # Filter stays records based on patient age (>=min age - <=max age)
 stays = filter_icustays_on_age(stays)
 
-# Save stays
-stays.to_csv(os.path.join(args.output_path, 'all_stays.csv'), index=False)
+# Identify patients who died in ICU (or 30 days after) and those who did not by assigning a mortality label (true or false)
+stays = add_inunit_mortality_to_icustays(stays, post_duration=30)
+
+# Identify patients who died in Hospital and those who did not by assigning another mortality label (true or false)
+stays = add_inhospital_mortality_to_icustays(stays, post_duration=30)
 
 """
 Read and Preprocess diagnosis Files to produce diagnoses csv files and phenotype label matrix
@@ -107,23 +98,14 @@ Read and Preprocess diagnosis Files to produce diagnoses csv files and phenotype
 # Read diagnosis descriptions and the diagnoses table
 diagnoses = read_icd_diagnoses_table(f'{args.mimic4_path}/hosp/d_icd_diagnoses.csv', f'{args.mimic4_path}/hosp/diagnoses_icd.csv')
 
-# Filter the diagnoses to include the diagnois of only stays that have been filtered earlier (based on common admission ID and patient ID)
-diagnoses = filter_diagnoses_on_stays(diagnoses, stays)
+# Filter the diagnoses based on respiratory/pneumonia-related ICD codes
+diagnoses = filter_respiratory_diagnoses(diagnoses)
 
-# Save the diagnoses file
-diagnoses.to_csv(os.path.join(args.output_path, 'all_diagnoses.csv'), index=False)
+# Filter the stays to inlcude only the respiratory patients
+stays = filter_stays_on_diagnoses(stays, diagnoses)
 
-# Count the frequency of each ICD diagnosis code in the dataset and store it in a 'counts' file
-count_icd_codes(diagnoses, output_path=os.path.join(args.output_path, 'diagnosis_counts.csv'))
-
-# Map ICD diagnosis codes to HCUP CCS 2015 clinical categories and benchmark flags
-with open(args.phenotype_definitions, 'r') as file:
-    phenotype_defs = yaml.safe_load(file)
-phenotypes = add_hcup_ccs_2015_groups(diagnoses, phenotype_defs)
-
-# Create a binary matrix of phenotype labels for each ICU stay
-make_phenotype_label_matrix(phenotypes, stays).to_csv(os.path.join(args.output_path, 'phenotype_labels.csv'),
-                                                      index=False, quoting=csv.QUOTE_NONNUMERIC)
+# Save stays
+stays.to_csv(os.path.join(args.output_path, 'all_stays.csv'), index=False)
 
 """
 Subject-based data extraction
@@ -134,9 +116,6 @@ subjects = stays.subject_id.unique()
 
 # Break up stays by subject in a subject-specific folder
 break_up_stays_by_subject(stays, args.output_path, subjects=subjects)
-
-# Break up diagnoses by subject in the same subject-specific folder from the last step
-break_up_diagnoses_by_subject(phenotypes, args.output_path, subjects=subjects)
 
 # Select items to keep from external file in resources
 items_to_keep = set(
