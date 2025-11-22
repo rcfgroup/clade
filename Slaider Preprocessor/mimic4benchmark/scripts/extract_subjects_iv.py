@@ -20,6 +20,7 @@ import yaml
 from mimic4benchmark.mimic4csv import *
 from mimic4benchmark.preprocessing import add_hcup_ccs_2015_groups, make_phenotype_label_matrix
 from mimic4benchmark.util import dataframe_from_csv
+import numpy as np
 
 """
 Define Shell Script Arguments
@@ -81,6 +82,9 @@ stays = merge_on_subject(stays, patients)
 
 # Filter the stays to obtain only those associated with hospital stays not exceeding a threshold
 stays = filter_hosp_stay_duration(stays, min_duration_hrs=4, max_duration_days=10)
+
+# Filter the stays s.t. each hosptial admission has at least 1 stay (remove all admissions with less than one stay)
+stays = filter_admissions_on_nb_icustays(stays, max_nb_stays=np.inf)
 
 # Filter stays records based on patient age (>=min age - <=max age)
 stays = filter_icustays_on_age(stays)

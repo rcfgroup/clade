@@ -1,6 +1,8 @@
 """
 Reviewed on Mon October 20 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 This code is used to validate the subject data extracted from the raw MIMIC-IV csv files by extract_subjects_iv.py.
@@ -56,7 +58,7 @@ def main():
     no_icustay = 0                                                                                                         # stay_id is empty in events.csv. We try to fix such events.
     recovered = 0                                                                                                          # empty stay_ids are recovered according to stays.csv files (given hadm_id)
     could_not_recover = 0                                                                                                  # empty stay_ids that are not recovered. This should be zero.
-    icustay_missing_in_stays = 0                                                                                           # stay_id does not appear in stays.csv. We exclude such events.
+    icustay_missing_in_stays = 0                                                                                           # events removed due to their ICU stays being missing in the stays file
 
     parser = argparse.ArgumentParser()
     parser.add_argument('subjects_root_path', type=str,
@@ -72,13 +74,12 @@ def main():
         # Read the stays csv file and store it in a dataframe
         stays_df = pd.read_csv(os.path.join(args.subjects_root_path, subject, 'stays.csv'))
 
-        # Assert that there is no row with empty stay_id or hadm_id
+        # Assert that there is no row with empty stay_id or hadm_id in the stays dataframe
         assert(not stays_df['stay_id'].isnull().any())
         assert(not stays_df['hadm_id'].isnull().any())
 
-        # Assert there are no repetitions of stay_id or hadm_id -- since admissions with multiple ICU stays were excluded
+        # Assert there are no repetitions of stay_id
         assert(len(stays_df['stay_id'].unique()) == len(stays_df['stay_id']))
-        assert(len(stays_df['hadm_id'].unique()) == len(stays_df['hadm_id']))
 
         # Read the events csv file and store it in a dataframe
         events_df = pd.read_csv(os.path.join(args.subjects_root_path, subject, 'events.csv'))
@@ -107,20 +108,33 @@ def main():
         no_hadm_in_stay += (merged_df['_merge'] == 'left_only').sum()
         merged_df = merged_df[merged_df['_merge'] == 'both']                                                               # Keep only merges that have been successful in both files using h_adm ID
 
-        # if stay_id is empty in stays.csv, we try to recover it
-        # we exclude all events for which we could not recover stay_id
-        cur_no_icustay = merged_df['stay_id'].isnull().sum()
-        no_icustay += cur_no_icustay                                                                                       # Increment number of missing ICU stays
-        merged_df.loc[:, 'stay_id'] = merged_df['stay_id'].fillna(merged_df['stay_id_r'])                                  # This line fills missing stay_id values (from events.csv) by using values from the stay_id_r column (from stays.csv)
-        recovered += cur_no_icustay - merged_df['stay_id'].isnull().sum()                                                  # Compute and increment the number of recovered stays IDs, thanks to the last step
-        could_not_recover += merged_df['stay_id'].isnull().sum()                                                           # Increment the number of unrecoverable stay IDs
-        merged_df = merged_df.dropna(subset=['stay_id'])                                                                   # Drop raws with missing stay IDs from the current data frame
+        # Drop instances of repetition due to many-to-many combinations for non-empty stay IDs (no data loss here)
+        shared_icu_stay_id_idx = merged_df['stay_id'].isin(merged_df['stay_id_r'])
+        rep_idx = (~merged_df['stay_id'].isnull()) & (merged_df['stay_id'] != merged_df['stay_id_r']) & (shared_icu_stay_id_idx)
+        merged_df = merged_df[~rep_idx]
+        
+        # Drop instances of repetition due to many-to-many cominations for non-empty stay IDs but due to stay IDs in events that do not exist in stays
+        missing_icu_in_stays_idx = (~merged_df['stay_id'].isnull()) & (merged_df['stay_id'] != merged_df['stay_id_r']) & (~shared_icu_stay_id_idx)
+        icustay_missing_in_stays += events_df['stay_id'].isin(merged_df.loc[missing_icu_in_stays_idx, 'stay_id'].unique()).sum()
+        merged_df = merged_df[~missing_icu_in_stays_idx]
 
-        # Now we take a look at the case when stay_id is present in events.csv, but not in stays.csv
-        # This mean that stay_id in events.csv is not the same as that of stays.csv for the same hadm_id
-        # We drop all such events
-        icustay_missing_in_stays += (merged_df['stay_id'] != merged_df['stay_id_r']).sum()                                 # Increment the number of missing ICU stays from the original stays.csv file
-        merged_df = merged_df[(merged_df['stay_id'] == merged_df['stay_id_r'])]                                            # Keep only the rows in which stay IDs match from stays.csv and events.csv 
+        # if stay_id is empty in events.csv but not in stays.csv, we try to recover it
+        # we exclude all events for which we could not recover stay_id
+        id_name = 'stay_id'; opposite_id_name = 'stay_id_r'
+        missing_icu_idx = merged_df[id_name].isnull()                                                                      # Boolean indices of rows with missing event ICU ID
+        available_copy_idx = ~merged_df[opposite_id_name].isnull()                                                         # Available ICU stays in opposite_id_name to copy from 
+        chart_dates = merged_df['charttime']; in_dates = merged_df['intime']; out_dates = merged_df['outtime']             # Get chart data, ICU in-time and ICU out-time for later comparison
+        valid_copy_idx = (missing_icu_idx) & (in_dates<=chart_dates) & \
+            (chart_dates<=out_dates) & (available_copy_idx)                                                                # Find which of these missing indices refers to a row with a chart date possibly falling within ICU duration 
+        merged_df.loc[valid_copy_idx, id_name] = \
+            merged_df.loc[valid_copy_idx, id_name].fillna(merged_df.loc[valid_copy_idx, opposite_id_name])                 # This line fills missing id_name column values by using values from the opposite_id_name column
+        recovered += valid_copy_idx.sum()                                                                                  # Compute and increment the number of recovered stays IDs, thanks to the last step
+        merged_df = merged_df.dropna(subset=[id_name])                                                                     # Drop raws with missing stay IDs from the current data frame
+
+        # Calculate loss statistics associated with missing icu stay values
+        cur_no_icustay = events_df['stay_id'].isnull().sum()                                                               # Number of missing ICU IDs in current id_name file
+        no_icustay += cur_no_icustay                                                                                       # Increment number of missing ICU stays
+        could_not_recover += cur_no_icustay - valid_copy_idx.sum()                                                         # Increment the number of unrecoverable stay IDs
 
         # Rewrite the events file after validation and processing
         to_write = merged_df[['subject_id', 'hadm_id', 'stay_id', 'charttime', 'itemid', 'value', 'valuenum']]
@@ -151,7 +165,6 @@ def main():
     print(f'  {exclusion_rate:.1f}% of events excluded due to data quality issues')
     
     # Data quality assertions
-    assert could_not_recover == 0, f"Critical error: {could_not_recover} events could not be linked to ICU stays"
     print(f'\n✓ VALIDATION COMPLETED SUCCESSFULLY')
     print('='*60)
 

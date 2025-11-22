@@ -168,6 +168,13 @@ def read_icustays_table(path):
 
     # Data quality checks and logging
     stays = stays[(stays['intime'].notnull()) & (stays['outtime'].notnull()) & (stays['intime']<=stays['outtime'])]
+    
+    # Remove duplicate ICU stays: keep only one if identical, remove all if conflicting
+    stays = stays.drop_duplicates()  # Remove exact duplicates (keep one)
+    
+    # Remove all rows with conflicting stay_id (same stay_id but different data)
+    conflicting_stays = stays[stays.duplicated(subset=['stay_id'], keep=False)]
+    stays = stays[~stays['stay_id'].isin(conflicting_stays['stay_id'])]
     print(f"INFO: Successfully loaded {stays.stay_id.unique().shape[0]} ICU stay records from csv files:")
     
     # Log some basic statistics
@@ -484,7 +491,9 @@ def merge_on_subject(table1, table2):
     # - how='inner': Keep only rows where subject_id exists in BOTH tables
     # - on=['subject_id']: Use subject_id as the key for merging both tables
     # This ensures we only include patients that have records in both datasets
-    return table1.merge(table2, how='inner', on=['subject_id'])
+    table1_clean = table1.dropna(subset=['subject_id'])
+    table2_clean = table2.dropna(subset=['subject_id'])
+    return table1_clean.merge(table2_clean, how='inner', on=['subject_id'])
 
 
 def merge_on_subject_admission(table1, table2):
@@ -507,7 +516,10 @@ def merge_on_subject_admission(table1, table2):
     # - left_on/right_on: Explicitly specify the key columns from each table
     # This ensures we only include specific hospital admissions that have records in both datasets
     # Useful for linking patient admission-level data across different clinical tables
-    return table1.merge(table2, how='inner', on=['subject_id', 'hadm_id'])
+    # Remove rows with missing subject_id or hadm_id
+    table1_clean = table1.dropna(subset=['subject_id', 'hadm_id'])
+    table2_clean = table2.dropna(subset=['subject_id', 'hadm_id'])
+    return table1_clean.merge(table2_clean, how='inner', on=['subject_id', 'hadm_id'])
 
 
 def filter_icustays_on_age(stays, min_age=16, max_age=120):
