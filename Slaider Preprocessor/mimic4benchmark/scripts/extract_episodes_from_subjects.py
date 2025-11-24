@@ -1,13 +1,15 @@
 """
 Reviewed on Tue October 21 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 The code breaks up per-subject data into separate episodes (pertaining to ICU stays). 
 
 Time series of events are stored in {SUBJECT_ID}/episode{#}_timeseries.csv (where # counts distinct episodes) 
 
-Episode-level information (patient age, gender, ethnicity, height, weight) and outcomes (mortality, length of stay, diagnoses) are stores in {SUBJECT_ID}/episode{#}.csv. 
+Episode-level information (patient age, gender, incurance, language, marital status, ethnicity, height, weight) and outcomes (mortality, hospital length of stay) are stored in {SUBJECT_ID}/episode{#}.csv. 
 
 The original code was written in Python 2 and adapted by the reviewer into Python 3.
 
@@ -24,8 +26,9 @@ from tqdm import tqdm
 from mimic4benchmark.subject import read_stays, read_diagnoses, read_events, get_events_for_stay,\
     add_hours_elapsed_to_events
 from mimic4benchmark.subject import convert_events_to_timeseries, get_first_valid_from_timeseries
-from mimic4benchmark.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events
+from mimic4benchmark.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events, remove_outliers_for_variable, read_variable_ranges
 from mimic4benchmark.preprocessing import assemble_episodic_data
+import numpy as np
 
 """
 Define Shell Script Arguments
@@ -57,6 +60,7 @@ Variable Mapping and Processing
 # Extract mappings from the variable map file
 var_map = read_itemid_to_variable_map(args.variable_map_file)                                                          # Map item IDs in MIMIC-IV to actual test/measurement name (ex: blood test)
 variables = var_map.variable.unique()                                                                                  # The list of unique variables (test/measurement names) in the mapping file
+var_range = read_variable_ranges(args.reference_range_file)                                                            # Measurement ranges
 
 """
 Creating Episode-Based Files for Patients/Subjects
@@ -79,28 +83,32 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         continue
 
     try:
-        # Read tables of this subject (ICU stays, diagnoses, and events)
+        # Read tables of this subject (ICU stays and events)
         stays = read_stays(os.path.join(args.subjects_root_path, subject_dir))   
-        diagnoses = read_diagnoses(os.path.join(args.subjects_root_path, subject_dir))
         events = read_events(os.path.join(args.subjects_root_path, subject_dir))
     except:
         # Raise  warning error if one of the subject's files can't be read properly
         sys.stderr.write('Error reading from disk for subject: {}\n'.format(subject_id))
         continue
 
-    # Create a data frame containing the merged stay and diagnosis characteristic data (age, ethniticity, etc.) for all episodes/stays
-    episodic_data = assemble_episodic_data(stays, diagnoses)
+    # Create a data frame containing the stay characteristic data (age, ethniticity, etc.) for all episodes/stays
+    episodic_data = assemble_episodic_data(stays)
 
     # Clean the events 
     events = map_itemids_to_variables(events, var_map)
     events = clean_events(events)
+
+    # Apply bounds on variables from events
+    available_variables = variables[np.isin(variables, events.variable)]                                               # Clinical variables available in the events dataframe
+    for clinical_var in available_variables:
+        events = remove_outliers_for_variable(events, clinical_var, var_range)
 
     # If there are no valid events for this subject, skip this instance of the loop to the next subject right away
     if events.shape[0] == 0:
         continue
 
     # Convert events to time series
-    timeseries = convert_events_to_timeseries(events, variables=variables)
+    timeseries = convert_events_to_timeseries(events, variables=available_variables)
 
     """
     Extracting separate episodes 
@@ -112,6 +120,7 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         stay_id = stays.stay_id.iloc[i]                                                                                # Stay ID
         intime = stays.intime.iloc[i]                                                                                  # Time at admission to icu
         outtime = stays.outtime.iloc[i]                                                                                # Time at discharge from icu
+        admittime = stays.admittime.iloc[i]                                                                            # Time at admission to hospital
 
         # Get the events associated with this stay
         episode = get_events_for_stay(timeseries, stay_id, intime, outtime)
@@ -119,8 +128,8 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
             # Skip this stay if not events are found for it
             continue
 
-        # Convert event timestamps to hours elapsed since ICU admission time
-        episode = add_hours_elapsed_to_events(episode, intime).set_index('HOURS').sort_index(axis=0)
+        # Convert event timestamps to hours elapsed since hospital admission time
+        episode = add_hours_elapsed_to_events(episode, admittime).set_index('HOURS').sort_index(axis=0)
         if stay_id in episodic_data.index:
             # Add weight and height to episodic characteristic data by using the stay ID key
             episodic_data.loc[stay_id, 'Weight'] = get_first_valid_from_timeseries(episode, 'Weight')

@@ -121,9 +121,12 @@ subjects = stays.subject_id.unique()
 # Break up stays by subject in a subject-specific folder
 break_up_stays_by_subject(stays, args.output_path, subjects=subjects)
 
-# Select items to keep from external file in resources
-items_to_keep = set(
-    [int(itemid) for itemid in dataframe_from_csv(args.itemids_file)['ITEMID'].unique()]) if args.itemids_file else None
+# Select items to keep from external file in resources (only those related to common respiratory measurements)
+#items_to_keep = set(
+#    [int(itemid) for itemid in dataframe_from_csv(args.itemids_file)['ITEMID'].unique()]) if args.itemids_file else None (51)
+items_to_keep = set([618, 220210, 3603, 224689, 614, 651, 224422, 615, 224690, 51, 220050, 225309, 6701, 455, 220179, 3313, 3315, 442, 3317, 3323, 3321, 224167, 227243, 
+    8368, 220051, 225310, 8555, 8441, 220180, 8502, 8440, 8503, 8504, 8507, 8506, 224643, 211, 220045, 3655, 677, 676, 223762, 3654, 678, 223761, 679, 834, 50817, 
+    8498, 220227, 646, 220277, 198, 226707, 226730, 1394, 763, 224639, 226512, 3580, 3693, 3581, 226531, 3582])
 
 # Save the clinical events per patient in the subject-specific folder
 for table in args.event_tables:

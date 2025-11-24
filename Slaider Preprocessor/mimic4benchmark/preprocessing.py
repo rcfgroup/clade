@@ -1,6 +1,8 @@
 """
 Reviewed on Sun October 19 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 This code defines a number of methods used for preprocessing patient data, divided into non-time and time-series processing.
@@ -46,6 +48,26 @@ e_map = {'ASIAN': 1,
          'UNKNOWN': 0,
          'OTHER': 0,
          '': 0}                                                                                         # Ethnicity map
+
+i_map = {'MEDICARE': 1,
+         'MEDICAID': 2,
+         'PRIVATE': 3,
+         'SELF PAY': 4,
+         'NO CHARGE': 5,
+         'OTHER': 0,
+         '': 0}                                                                                         # Insurance map
+
+l_map = {'ENGLISH': 1,
+         '?': 0,
+         'OTHER': 0,
+         '': 0}                                                                                         # Language map
+
+m_map = {'SINGLE': 1,
+         'MARRIED': 2,
+         'WIDOWED': 3,
+         'DIVORCED': 4,
+         'OTHER': 0,
+         '': 0}                                                                                         # Marital status map
 
 diagnosis_labels = ['I169', 'I509', 'I2510', 'I4891', 'E119', 'N179', 'E785', 'J9690',
 'K219', 'N390', 'E7801', 'D649', 'E039', 'J189', 'E872', 'D62', 'J449', 'Z7901', 'R6520',
@@ -153,6 +175,128 @@ def transform_ethnicity(ethnicity_series):
     )}
 
 
+def transform_insurance(insurance_series):
+    """
+    Transforms insurance string values to standardized integer labels using a global mapping.
+    
+    Args:
+        insurance_series (pandas.Series): Series containing insurance values as strings
+        
+    Returns:
+        dict: Dictionary with key 'Insurance' containing Series of integer labels
+            
+    Raises:
+        NameError: If global `i_map` is not defined
+        ValueError: If `i_map` is invalid or missing 'OTHER' key
+
+    Developer:
+        Samer A. Mohamed
+    """
+    
+    global i_map
+    
+    # Validate global mapping
+    if 'i_map' not in globals():
+        raise NameError("transform_insurance(): Global insurance mapping 'i_map' is not defined")
+    
+    if not isinstance(i_map, dict) or 'OTHER' not in i_map:
+        raise ValueError("transform_insurance(): Global 'i_map' must be a dictionary containing 'OTHER' key")
+    
+    # Validate input
+    if not isinstance(insurance_series, pd.Series):
+        raise TypeError("transform_insurance(): Input must be pandas Series")
+    
+    # Aggregate insurance categories
+    def aggregate_insurance(insurance_str):
+        return insurance_str.replace('-', ' ')
+    
+    insurance_series = insurance_series.apply(aggregate_insurance)
+    
+    # Map values with fallback to OTHER
+    return {'Insurance': insurance_series.fillna('').apply(
+        lambda s: i_map[s] if s in i_map else i_map['OTHER']
+    )}
+
+def transform_language(language_series):
+    """
+    Transforms language string values to standardized integer labels using a global mapping.
+    
+    Args:
+        language_series (pandas.Series): Series containing language values as strings
+        
+    Returns:
+        dict: Dictionary with key 'Language' containing Series of integer labels
+            
+    Raises:
+        NameError: If global `l_map` is not defined
+        ValueError: If `l_map` is invalid or missing 'OTHER' key
+
+    Developer:
+        Samer A. Mohamed
+    """
+    
+    global l_map
+    
+    # Validate global mapping
+    if 'l_map' not in globals():
+        raise NameError("transform_language(): Global language mapping 'l_map' is not defined")
+    
+    if not isinstance(l_map, dict) or 'OTHER' not in l_map:
+        raise ValueError("transform_language(): Global 'l_map' must be a dictionary containing 'OTHER' key")
+    
+    # Validate input
+    if not isinstance(language_series, pd.Series):
+        raise TypeError("transform_language(): Input must be pandas Series")
+    
+    # Aggregate language categories
+    def aggregate_language(language_str):
+        return language_str.replace('?', '')
+    
+    lanuage_series = language_series.apply(aggregate_language)
+    
+    # Map values with fallback to OTHER
+    return {'Language': language_series.fillna('').apply(
+        lambda s: l_map[s] if s in l_map else l_map['OTHER']
+    )}
+
+
+def transform_status(status_series):
+    """
+    Transforms marital status string values to standardized integer labels using a global mapping.
+    
+    Args:
+        status_series (pandas.Series): Series containing marital status values as strings
+        
+    Returns:
+        dict: Dictionary with key 'Status' containing Series of integer labels
+            
+    Raises:
+        NameError: If global `m_map` is not defined
+        ValueError: If `m_map` is invalid or missing 'OTHER' key
+
+    Developer:
+        Samer A. Mohamed
+    """
+    
+    global m_map
+    
+    # Validate global mapping
+    if 'm_map' not in globals():
+        raise NameError("transform_status(): Global language mapping 'm_map' is not defined")
+    
+    if not isinstance(m_map, dict) or 'OTHER' not in m_map:
+        raise ValueError("transform_status(): Global 'm_map' must be a dictionary containing 'OTHER' key")
+    
+    # Validate input
+    if not isinstance(status_series, pd.Series):
+        raise TypeError("transform_status(): Input must be pandas Series")
+    
+    # Map values with fallback to OTHER
+    return {'Status': status_series.fillna('').apply(
+        lambda s: m_map[s] if s in m_map else m_map['OTHER']
+    )}
+
+
 def extract_diagnosis_labels(diagnoses):
     """
     Extracts diagnosis labels as binary features for each ICU stay.
@@ -205,21 +349,19 @@ def extract_diagnosis_labels(diagnoses):
     return labels.rename(dict(zip(diagnosis_labels, ['Diagnosis ' + d for d in diagnosis_labels])), axis=1)
 
 
-def assemble_episodic_data(stays, diagnoses):
+def assemble_episodic_data(stays):
     """
-    Assembles episodic data for ICU stays by combining demographic and clinical features.
+    Assembles episodic data for ICU stays by combining demographic features.
     
     Args:
         stays (pandas.DataFrame): ICU stays data with columns:
-            stay_id, age, los, mortality, gender, ethnicity/race
-        diagnoses (pandas.DataFrame): Diagnosis data with columns:
-            stay_id, icd_code
+            stay_id, age, los, mortality, gender, ethnicity/race, etc.
             
     Returns:
         pandas.DataFrame: Combined feature matrix with:
             - Index: stay_id
             - Columns: Ethnicity, Gender, Age, Height, Weight, Length of Stay, Mortality, 
-                       and binary diagnosis features
+                       Language, Marital Status, and Insurance
     
     Raises:
         KeyError: If required columns are missing from input DataFrames
@@ -230,26 +372,31 @@ def assemble_episodic_data(stays, diagnoses):
     """
     
     # Validate input DataFrames
-    if not isinstance(stays, pd.DataFrame) or not isinstance(diagnoses, pd.DataFrame):
-        raise TypeError("assemble_episodic_data(): Both stays and diagnoses must be pandas DataFrames")
+    if not isinstance(stays, pd.DataFrame):
+        raise TypeError("assemble_episodic_data(): Stays must be pandas DataFrames")
     
     # Check for required columns in stays
-    required_stays_columns = ['stay_id', 'age', 'los', 'mortality', 'gender', 'race']
+    required_stays_columns = ['stay_id', 'age', 'los', 'mortality', 'gender', 'race', 'insurance', 'language', 'marital_status']
     missing_stays = [col for col in required_stays_columns if col not in stays.columns]
     if missing_stays:
         raise KeyError(f"assemble_episodic_data(): Missing required columns in stays: {missing_stays}")
     
     # Assemble basic episodic data
+    length_of_hospital_stay = (stays.dischtime - stays.admittime).dt.total_seconds() / (24 * 3600.0)
     data = {
         'Icustay': stays.stay_id, 
         'Age': stays.age, 
-        'Length of Stay': stays.los,
+        'Length of Hosp Stay': length_of_hospital_stay,
+        'Length of ICU Stay': stays.los,
         'Mortality': stays.mortality
     }
     
     # Add transformed demographic features
     data.update(transform_gender(stays.gender))
     data.update(transform_ethnicity(stays.race))
+    data.update(transform_insurance(stays.insurance))
+    data.update(transform_language(stays.language))
+    data.update(transform_status(stays.marital_status))
     
     # Initialize missing clinical measurements
     data['Height'] = np.nan
@@ -259,10 +406,10 @@ def assemble_episodic_data(stays, diagnoses):
     data = pd.DataFrame(data).set_index('Icustay')
     
     # Reorder columns for consistent output
-    data = data[['Ethnicity', 'Gender', 'Age', 'Height', 'Weight', 'Length of Stay', 'Mortality']]
+    data = data[['Ethnicity', 'Gender', 'Age', 'Height', 'Weight', 'Insurance', 'Language', 'Status', 'Length of Hosp Stay', 'Length of ICU Stay', 'Mortality']]
     
     # Merge with diagnosis labels
-    return data.merge(extract_diagnosis_labels(diagnoses), left_index=True, right_index=True)
+    return data
 
 
 def add_hcup_ccs_2015_groups(diagnoses, definitions):
@@ -575,7 +722,6 @@ def remove_outliers_for_variable(events, variable, ranges):
     
     # Skip if variable not in ranges
     if variable not in ranges.index:
-        print(f"Warning from remove_outliers_for_variable(): No range definitions found for variable '{variable}'")
         return events
     
     # Get events for this variable

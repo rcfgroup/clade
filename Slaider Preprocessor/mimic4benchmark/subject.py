@@ -1,3 +1,22 @@
+"""
+Reviewed on Sun October 19 2025
+
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
+Description:
+
+This code defines a number of methods used for subject-based preprocessing.
+
+The code is used as a utility for useful data/feature processing for machine learning.
+
+The original code was written in Python 2 and adapted by the reviewer into Python 3.
+
+@reviewer: Samer Ahmed (sama11@leicester.ac.uk)
+@supervisor: Rob Free (rob.free@leicester.ac.uk)
+@project: Slaider 
+@affiliation: School of Computing and Mathematical Sciences, Univesity of Leicester
+"""
+
 import numpy as np
 import os
 import pandas as pd
@@ -45,16 +64,18 @@ def read_stays(subject_path):
         raise ValueError(f"Failed to read stays CSV file: {e}")
     
     # Validate required columns exist
-    required_columns = ['intime', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'los', 'mortality_inunit', 'gender', 'race']
+    required_columns = ['admittime', 'dischtime', 'intime', 'insurance', 'language', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'mortality_inhospital', 'gender', 'race']
     missing_columns = [col for col in required_columns if col not in stays.columns]
     if missing_columns:
         raise KeyError(f"Missing required columns in stays data: {missing_columns}")
-    stays = stays.rename(columns={'mortality_inunit': 'mortality'})
+    stays = stays.rename(columns={'mortality_inhospital': 'mortality'})
     
     # Convert datetime columns to proper pandas datetime format
     try:
         stays.intime = pd.to_datetime(stays.intime)
         stays.outtime = pd.to_datetime(stays.outtime)
+        stays.admittime = pd.to_datetime(stays.admittime)
+        stays.dischtime = pd.to_datetime(stays.dischtime)
         stays.dod = pd.to_datetime(stays.dod)
         stays.deathtime = pd.to_datetime(stays.deathtime)
     except Exception as e:
