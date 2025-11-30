@@ -64,7 +64,7 @@ def read_stays(subject_path):
         raise ValueError(f"Failed to read stays CSV file: {e}")
     
     # Validate required columns exist
-    required_columns = ['admittime', 'dischtime', 'intime', 'insurance', 'language', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'mortality_inhospital', 'gender', 'race']
+    required_columns = ['admittime', 'dischtime', 'intime', 'insurance', 'language', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'mortality_inhospital', 'gender', 'race', 'prev_admit']
     missing_columns = [col for col in required_columns if col not in stays.columns]
     if missing_columns:
         raise KeyError(f"Missing required columns in stays data: {missing_columns}")

@@ -9,7 +9,7 @@ The code breaks up per-subject data into separate episodes (pertaining to ICU st
 
 Time series of events are stored in {SUBJECT_ID}/episode{#}_timeseries.csv (where # counts distinct episodes) 
 
-Episode-level information (patient age, gender, incurance, language, marital status, ethnicity, height, weight) and outcomes (mortality, hospital length of stay) are stored in {SUBJECT_ID}/episode{#}.csv. 
+Episode-level information (patient age, gender, incurance, language, marital status, ethnicity, height, weight) and outcomes (mortality, deterioration, and hospital length of stay) are stored in {SUBJECT_ID}/episode{#}.csv. 
 
 The original code was written in Python 2 and adapted by the reviewer into Python 3.
 
@@ -148,6 +148,7 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
 
             - Other columns sort alphabetically: 'BloodPressure', 'HeartRate', 'Temp'
         """
+        episode['Pulse blood pressure'] = episode['Systolic blood pressure'] - episode['Diastolic blood pressure'] # Add pulse pressure to the features
         columns = list(episode.columns)
         columns_sorted = sorted(columns, key=(lambda x: "" if x == "Hours" else x))
         episode = episode[columns_sorted]

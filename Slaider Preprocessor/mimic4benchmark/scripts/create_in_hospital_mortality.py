@@ -1,6 +1,8 @@
 """
 Reviewed on Wed October 22 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 The code extracts training and testing datasets for in-hospital mortality prediction task. 
@@ -21,24 +23,23 @@ random.seed(49297)
 from tqdm import tqdm
 
 
-def process_partition(args, partition, eps=1e-6, n_hours=48):
+def process_partition(args, partition, eps=1e-6, n_hours=4):
     """
-    Processes a dataset partition (train/val/test) to create filtered time-series data
-    for ICU mortality prediction using the first n_hours of patient stay.
+    Processes a dataset partition (train/test) to create filtered time-series data
+    for hospital mortality prediction using at least n_hours of patient ICU stay.
     
     For each patient, this function:
-    1. Checks if length of stay meets minimum requirement (default: 48 hours)
-    2. Filters time-series measurements to the first n_hours of ICU stay
-    3. Extracts mortality labels and ICU stay identifiers
-    4. Creates standardized output files for machine learning training
+    1. Checks if ICU length of stay meets minimum requirement (default: 4 hours)
+    2. Extracts mortality labels, hospital and ICU stay identifiers
+    3. Creates standardized output files for machine learning training
     
     Args:
         args: Command line arguments containing:
             - root_path: Input directory containing raw data partitions
             - output_path: Output directory for processed data
-        partition: Dataset partition to process ('train', 'val', or 'test')
+        partition: Dataset partition to process ('train' or 'test')
         eps: Tolerance for floating-point comparisons (default: 1e-6)
-        n_hours: Minimum required length of stay in hours (default: 48)
+        n_hours: Minimum required length of ICU stay in hours (default: 4)
     
     Outputs:
         - Filtered time-series CSV files in output_dir
@@ -53,14 +54,14 @@ def process_partition(args, partition, eps=1e-6, n_hours=48):
     if not os.path.exists(output_dir):
         os.mkdir(output_dir)
 
-    # List to store processed sample metadata: (filename, icustay_id, mortality_label)
+    # List to store processed sample metadata: (filename, Icustay, Hospstay, Previous, Ethnicity, Gender, Age, Insurance, Language, Status, Mortality)
     xy_pairs = []
     
     # Get list of patient folders (filtered to only numeric directory names)
     patients = list(filter(str.isdigit, os.listdir(os.path.join(args.root_path, partition))))
     
     # Process each patient in the partition
-    for patient in tqdm(patients, desc='Iterating over patients in {} for in-hospital mortality task'.format(partition)):
+    for patient in tqdm(patients, desc='Iterating over patients in {} for hospital mortality task'.format(partition)):
         patient_folder = os.path.join(args.root_path, partition, patient)
         
         # Find all time-series files for this patient (files containing "timeseries" in name)
@@ -77,19 +78,27 @@ def process_partition(args, partition, eps=1e-6, n_hours=48):
                 if label_df.shape[0] == 0:
                     continue
                     
-                # Extract ICU stay identifier and mortality label
+                # Extract ICU and hospital stay identifier and mortality label
                 icustay = label_df['Icustay'].iloc[0]
+                hospstay = label_df['Hospstay'].iloc[0]
+                previous = label_df['Previous'].iloc[0]
+                ethnicity = label_df['Ethnicity'].iloc[0]
+                gender = label_df['Gender'].iloc[0]
+                age = label_df['Age'].iloc[0]
+                insurance = label_df['Insurance'].iloc[0]
+                language = label_df['Language'].iloc[0]
+                status = label_df['Status'].iloc[0]
                 mortality = int(label_df.iloc[0]["Mortality"])
                 
-                # Calculate length of stay in hours (convert from days)
-                los = 24.0 * label_df.iloc[0]['Length of Stay']  # in hours
+                # Calculate length of ICU stay in hours (convert from days)
+                los = 24.0 * label_df.iloc[0]['Length of ICU Stay']  # in hours
                 
                 # Skip patients with missing length of stay
                 if pd.isnull(los):
-                    print("\n\t(length of stay is missing)", patient, ts_filename)
+                    print("\n\t(length of ICU stay is missing)", patient, ts_filename)
                     continue
 
-                # Filter: Only include patients with length of stay >= n_hours
+                # Filter: Only include patients with ICU length of stay >= n_hours
                 if los < n_hours - eps:
                     continue
 
@@ -101,9 +110,8 @@ def process_partition(args, partition, eps=1e-6, n_hours=48):
                 # Extract timestamps from each line (first column)
                 event_times = [float(line.split(',')[0]) for line in ts_lines]
 
-                # Filter time-series events to only include those within first n_hours of ICU stay
-                ts_lines = [line for (line, t) in zip(ts_lines, event_times)
-                            if -eps < t < n_hours + eps]
+                # Include time-series events of ICU stay as a subset of hospital stay
+                ts_lines = [line for (line, t) in zip(ts_lines, event_times)]
 
                 # Skip if no measurements remain after time filtering
                 if len(ts_lines) == 0:
@@ -118,7 +126,8 @@ def process_partition(args, partition, eps=1e-6, n_hours=48):
                         outfile.write(line)
 
                 # Store sample metadata for listfile
-                xy_pairs.append((output_ts_filename, icustay, mortality))
+                xy_pairs.append((output_ts_filename, icustay, hospstay, previous, ethnicity, gender, age, 
+                insurance, language, status, mortality))
 
     # Print processing statistics
     print("Number of created samples:", len(xy_pairs))
@@ -131,9 +140,11 @@ def process_partition(args, partition, eps=1e-6, n_hours=48):
 
     # Create listfile.csv containing all sample metadata and labels
     with open(os.path.join(output_dir, "listfile.csv"), "w") as listfile:
-        listfile.write('stay,period_length,stay_id,y_true\n')
-        for (x, icustay, y) in xy_pairs:
-            listfile.write('{},0,{},{:d}\n'.format(x, icustay, y))
+        listfile.write('episode_file,period_length,stay_id,hadm_id,prev_admit,race,gender,age,insurance,language,status,y_true\n')
+        for (x, icustay, hospstay, previous, ethnicity, gender, age, 
+                insurance, language, status, y) in xy_pairs:
+            listfile.write('{},0,{},{},{},{},{},{},{},{},{},{:d}\n'.format(x, icustay, hospstay, previous, ethnicity, gender, age, 
+                insurance, language, status, y))
 
 
 def main():
@@ -141,7 +152,7 @@ def main():
     Main Script
     """
     # Create command-line argument parser for data splitting script
-    parser = argparse.ArgumentParser(description="Create data for in-hospital mortality prediction task.")
+    parser = argparse.ArgumentParser(description="Create data for hospital-mortality prediction task.")
     # Root path: patients' directory
     parser.add_argument('root_path', type=str, help="Path to root folder containing train and test sets.")
     # Output path: directory to store training and testing datasets for machine learning

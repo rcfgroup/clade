@@ -102,11 +102,13 @@ Read and Preprocess diagnosis Files to produce diagnoses csv files and phenotype
 # Read diagnosis descriptions and the diagnoses table
 diagnoses = read_icd_diagnoses_table(f'{args.mimic4_path}/hosp/d_icd_diagnoses.csv', f'{args.mimic4_path}/hosp/diagnoses_icd.csv')
 
-# Filter the diagnoses based on respiratory/pneumonia-related ICD codes
-diagnoses = filter_respiratory_diagnoses(diagnoses)
+# Filter the stays based on respiratory/pneumonia-related ICD codes
+stays = create_respiratory_diagnoses(stays, diagnoses)
 
-# Filter the stays to inlcude only the respiratory patients
-stays = filter_stays_on_diagnoses(stays, diagnoses)
+# Write train/test split to resources
+split_df = temporal_train_test_split(stays)
+split_df[['subject_id', 'val_or_not']].to_csv(os.path.join(os.path.dirname(__file__), '../resources', 'valset_iv.csv'), header=False, index=False)
+split_df[['subject_id', 'test_or_not']].to_csv(os.path.join(os.path.dirname(__file__), '../resources', 'testset_iv.csv'), header=False, index=False)
 
 # Save stays
 stays.to_csv(os.path.join(args.output_path, 'all_stays.csv'), index=False)
@@ -122,8 +124,6 @@ subjects = stays.subject_id.unique()
 break_up_stays_by_subject(stays, args.output_path, subjects=subjects)
 
 # Select items to keep from external file in resources (only those related to common respiratory measurements)
-#items_to_keep = set(
-#    [int(itemid) for itemid in dataframe_from_csv(args.itemids_file)['ITEMID'].unique()]) if args.itemids_file else None (51)
 items_to_keep = set([618, 220210, 3603, 224689, 614, 651, 224422, 615, 224690, 51, 220050, 225309, 6701, 455, 220179, 3313, 3315, 442, 3317, 3323, 3321, 224167, 227243, 
     8368, 220051, 225310, 8555, 8441, 220180, 8502, 8440, 8503, 8504, 8507, 8506, 224643, 211, 220045, 3655, 677, 676, 223762, 3654, 678, 223761, 679, 834, 50817, 
     8498, 220227, 646, 220277, 198, 226707, 226730, 1394, 763, 224639, 226512, 3580, 3693, 3581, 226531, 3582])

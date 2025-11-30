@@ -1,6 +1,8 @@
 """
 Reviewed on Wed October 22 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 The code extracts training and testing datasets for length of stay regression task. 
@@ -22,7 +24,7 @@ random.seed(49297)
 from tqdm import tqdm
 
 
-def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps=1e-6):
+def process_partition(args, partition, sample_rate=2.0, shortest_length=0.0, eps=1e-6):
     """
     Processes a dataset partition to create time-series samples for remaining length of stay prediction
     using dynamic sampling throughout each patient's ICU stay.
@@ -37,9 +39,9 @@ def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps
         args: Command line arguments containing:
             - root_path: Input directory containing raw data partitions
             - output_path: Output directory for processed data
-        partition: Dataset partition to process ('train', 'val', or 'test')
-        sample_rate: Time interval in hours between prediction points (default: 1.0)
-        shortest_length: Minimum time from ICU admission for first prediction point (default: 4.0)
+        partition: Dataset partition to process ('train' or 'test')
+        sample_rate: Time interval in hours between prediction points (default: 2.0)
+        shortest_length: Minimum time from ICU admission for first prediction point (default: 0.0)
         eps: Tolerance for floating-point comparisons (default: 1e-6)
     
     Outputs:
@@ -55,7 +57,7 @@ def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps
     if not os.path.exists(output_dir):
         os.mkdir(output_dir)
 
-    # List to store processed samples: (filename, prediction_time, icustay_id, remaining_LOS)
+    # List to store processed samples: (filename, Icustay, Hospstay, Previous, Ethnicity, Gender, Age, Insurance, Language, Status, remaining_LOS)
     xty_triples = []
     
     # Get list of patient folders (filtered to only numeric directory names)
@@ -80,11 +82,19 @@ def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps
                     print("\n\t(empty label file)", patient, ts_filename)
                     continue
                     
-                # Extract ICU stay identifier
+                # Extract Hospital and ICU stay identifier
                 icustay = label_df['Icustay'].iloc[0]
+                hospstay = label_df['Hospstay'].iloc[0]
+                previous = label_df['Previous'].iloc[0]
+                ethnicity = label_df['Ethnicity'].iloc[0]
+                gender = label_df['Gender'].iloc[0]
+                age = label_df['Age'].iloc[0]
+                insurance = label_df['Insurance'].iloc[0]
+                language = label_df['Language'].iloc[0]
+                status = label_df['Status'].iloc[0]
                 
-                # Calculate length of stay in hours (convert from days)
-                los = 24.0 * label_df.iloc[0]['Length of Stay']  # in hours
+                # Calculate hospital length of stay in hours (convert from days)
+                los = 24.0 * label_df.iloc[0]['Length of Hosp Stay']  # in hours
                 
                 # Skip patients with missing length of stay
                 if pd.isnull(los):
@@ -107,7 +117,7 @@ def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps
 
                 # Skip if no measurements remain after time filtering
                 if len(ts_lines) == 0:
-                    print("\n\t(no events in ICU) ", patient, ts_filename)
+                    print("\n\t(no events in stay) ", patient, ts_filename)
                     continue
 
                 # Generate prediction time points throughout the ICU stay
@@ -128,7 +138,8 @@ def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps
                 for t in sample_times:
                     # Calculate remaining length of stay from prediction time
                     remaining_los = los - t
-                    xty_triples.append((output_ts_filename, t, icustay, remaining_los))
+                    xty_triples.append((output_ts_filename, t, icustay, hospstay, previous, ethnicity, gender, age, 
+                    insurance, language, status, remaining_los))
 
     # Print processing statistics
     print("Number of created samples:", len(xty_triples))
@@ -141,9 +152,11 @@ def process_partition(args, partition, sample_rate=1.0, shortest_length=4.0, eps
 
     # Create listfile.csv containing all sample metadata with prediction times and remaining LOS
     with open(os.path.join(output_dir, "listfile.csv"), "w") as listfile:
-        listfile.write('stay,period_length,stay_id,y_true\n')
-        for (x, t, icustay, y) in xty_triples:
-            listfile.write('{},{:.6f},{},{:.6f}\n'.format(x, t, icustay, y))
+        listfile.write('episode_file,period_length,stay_id,hadm_id,prev_admit,race,gender,age,insurance,language,status,y_true\n')
+        for (x, t, icustay, hospstay, previous, ethnicity, gender, age, 
+                    insurance, language, status, remaining_los) in xty_triples:
+            listfile.write('{},{:.6f},{},{},{},{},{},{},{},{},{},{:.6f}\n'.format(x, t, icustay, hospstay, previous, ethnicity, gender, age, 
+                    insurance, language, status, remaining_los))
 
 def main():
     """

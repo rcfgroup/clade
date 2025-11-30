@@ -41,7 +41,7 @@ def read_patients_table(path):
         KeyError: If required columns are missing
         ValueError: If date conversion fails
     """
-    required_columns = ['subject_id', 'gender', 'anchor_age', 'dod']
+    required_columns = ['subject_id', 'gender', 'anchor_age', 'anchor_year', 'dod']
     
     try:
         # Read only necessary columns for efficiency
@@ -99,7 +99,7 @@ def read_admissions_table(path):
         ValueError: If datetime conversion fails
     """
     required_columns = ['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime', 'insurance', 'language', 
-        'marital_status', 'race']
+        'marital_status', 'race', 'admission_type']
     
     try:
         # Read only necessary columns for efficiency
@@ -235,6 +235,40 @@ def read_icd_diagnoses_table(path_to_description, path_to_diagnoses):
 
     return diagnoses
 
+def temporal_train_test_split(stays, val_size=0.16, test_size=0.2, date_col='admittime'):
+    """
+    Temporal split function: Returns patient IDs for train/validation/test splits.
+
+    Args:
+        stays (df): Stays data frame.
+        val_size (float): Validation split size.
+        test_size (float): Test split size.
+        date_col (str): Date column.
+
+    Returns:
+        split_df (df): Dataframe containing boolean states for train/validation/test.
+
+    Raises:
+        N/A.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    # Get unique patients with their first admission date
+    split_df = stays.groupby('subject_id')[date_col].min().reset_index()
+    
+    # Sort by admission date (chronological order)
+    split_df = split_df.sort_values(date_col)
+    split_df['test_or_not'] = 0
+    split_df['val_or_not'] = 0
+
+    # Split patients temporally - use iloc for positional indexing
+    test_split_idx = int(len(split_df) * (1 - test_size))
+    val_split_idx = int(len(split_df) * (1 - (test_size + val_size)))
+    split_df.iloc[test_split_idx:, split_df.columns.get_loc('test_or_not')] = 1
+    split_df.iloc[val_split_idx:test_split_idx, split_df.columns.get_loc('val_or_not')] = 1
+    
+    return split_df[['subject_id', 'test_or_not', 'val_or_not']]
 
 def estimate_row_count(file_path):
     """
@@ -834,25 +868,74 @@ def filter_diagnoses_on_stays(diagnoses, stays):
     
     return filtered_diagnoses
 
-def filter_stays_on_diagnoses(stays, diagnoses):
+
+def create_respiratory_diagnoses(stays, diagnoses):
     """
-    Stays filtering function: Filters stays to include only those associated with diagnoses.
+    Stays filtering function: Filters stays to include only respiratory and adds resipratory deterioration to the df.
 
     Args:
-        stays (DataFrame): ICU stays data containing subject_id, hadm_id, and stay_id columns.
+        stays (DataFrame): Patient stays data containing subject_id and hadm_id columns.
         diagnoses (DataFrame): Patient diagnoses data containing subject_id and hadm_id columns.
 
     Returns:
-        DataFrame: Filtered stays containing only ICU stays with specific diagnoses.
+        DataFrame: Filtered stays containing only diagnoses from patients with respiratory conditions.
 
     Developer:
         Samer A. Mohamed.
     """
+
+    # ICD-10 codes (MIMIC-IV uses ICD-10)
+    icd10_patterns = ['A01', 'A022', 'A202', 'A212', 'A221', 'A310', 'A370', 'A371', 'A430', 
+    'A481', 'B012', 'B052', 'B371', 'B380', 'B381', 'B382', 'B390', 'B391', 'B392', 'B583', 
+    'B59', 'B778', 'J12', 'J13', 'J14', 'J15', 'J16', 'J17', 'J18', 'J851', 'J852', 'B59']
     
+    # ICD-9 codes (for older data or cross-referencing)
+    icd9_patterns = ['20', '329', '322', '324', '320', '321', '323', '204', '205', '203', 
+    '212', '221', '48284', '1144', '1145', '1363', '4803', '4809', '4822', '48283', '4830', 
+    '48289', '48240', '48241', '48242', '48240', '4820', '48232', '4821', '48241', '48242', 
+    '48282', '1363']
+
+    # All codes for critical initial diagnoses
+    critical_diagnoses_icd10 = ['A01', 'A202', 'A212', 'A221', 'A430', 'A481', 'J851',
+    'J852', 'J13', 'J14', 'J15']
+    critical_diagnoses_icd9 = ['48284', '48283', '48232', '204', '205',
+    '203', '320', '322', '324']
+
+    # All codes for cardiac arrest
+    cardiac_arrest_diagnoses = ['4275', 'I468', 'I469', 'I46', 'I462']
+    
+    # Filter for respiratory diagnoses
+    diagnoses['icd_code'] = diagnoses['icd_code'].str.strip().str.upper()
+    respiratory_mask = (diagnoses['icd_code'].notna() & (
+            diagnoses['icd_code'].str.startswith(tuple(icd10_patterns)) |
+            diagnoses['icd_code'].isin(tuple(icd9_patterns))
+        )
+    )
+
+    # Associated hospital admissions
+    filtered_hosp_admit = diagnoses.loc[respiratory_mask, 'hadm_id']
+
+    # Filter the stays
+    filtered_stays = stays[stays['hadm_id'].isin(filtered_hosp_admit)]
+
     # Perform inner join to keep only stays that match diagnoses
-    filtered_stays = stays.merge(diagnoses, how='inner',
+    filtered_stays = filtered_stays.merge(diagnoses, how='inner',
                                         left_on=['subject_id', 'hadm_id'], 
                                         right_on=['subject_id', 'hadm_id'])
+
+    # Compute respiratory deterioration based on three conditions
+    cond1 = ((filtered_stays['dischtime']-pd.Timedelta(days=1)) <= filtered_stays['admittime']) # Death within 24 hours
+    hosp_admits_with_nc_diagnoses = filtered_stays.loc[(~filtered_stays['icd_code'].isin(critical_diagnoses_icd9)) & (~filtered_stays['icd_code'].str.startswith(tuple(critical_diagnoses_icd10))) & \
+        (filtered_stays['seq_num'] == 1), 'hadm_id'] # Hospital admissions with no critical diagnoses
+    non_critical_initial_diagnosis = filtered_stays['hadm_id'].isin(hosp_admits_with_nc_diagnoses)
+    cond2 = ((filtered_stays['admission_type']=='ELECTIVE') & (filtered_stays['mortality_inhospital'])) | \
+    ((filtered_stays['admission_type']=='EMERGENCY') & (filtered_stays['mortality_inhospital']) & (non_critical_initial_diagnosis)) # Non critical initial diagnosis but eventual death
+    hosp_admits_with_cardiac_arrest = filtered_stays.loc[(filtered_stays['icd_code'].isin(cardiac_arrest_diagnoses)) \
+        , 'hadm_id'] # Hospital admissions with cardiac arrests incident
+    cond3 = filtered_stays['hadm_id'].isin(hosp_admits_with_cardiac_arrest)
+    deterioration_mask = (cond1) | (cond2) | (cond3) # Deterioration boolean mask
+    filtered_stays['deterioration'] = 0
+    filtered_stays.loc[deterioration_mask, 'deterioration'] = 1
 
     # Data quality checks and logging
     print(f"INFO: Successfully filtered hospital admissions based on particular diagnoses")
@@ -863,37 +946,6 @@ def filter_stays_on_diagnoses(stays, diagnoses):
     print(f"  - Number of diagnosis-filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
     
     return filtered_stays
-
-
-def filter_respiratory_diagnoses(diagnoses):
-    """
-    Diagnosis filtering function: Filters diagnoses to include only respiratory.
-
-    Args:
-        diagnoses (DataFrame): Patient diagnoses data containing subject_id and hadm_id columns.
-
-    Returns:
-        DataFrame: Filtered diagnoses containing only diagnoses from patients with respiratory conditions.
-
-    Developer:
-        Samer A. Mohamed.
-    """
-
-    # ICD-10 codes (MIMIC-IV uses ICD-10)
-    icd10_patterns = ['J12', 'J13', 'J14', 'J15', 'J16', 'J17', 'J18', 'J69']
-    
-    # ICD-9 codes (for older data or cross-referencing)
-    icd9_patterns = ['480', '481', '482', '483', '485', '486', '507']
-    
-    # Filter for respiratory diagnoses
-    diagnoses['icd_code'] = diagnoses['icd_code'].str.strip().str.upper()
-    respiratory_mask = (diagnoses['icd_code'].notna() & (
-            diagnoses['icd_code'].str.startswith(tuple(icd10_patterns)) |
-            diagnoses['icd_code'].str.startswith(tuple(icd9_patterns))
-        )
-    )
-    
-    return diagnoses[respiratory_mask]
 
 
 def break_up_stays_by_subject(stays, output_path, subjects=None):
@@ -964,6 +1016,17 @@ def break_up_stays_by_subject(stays, output_path, subjects=None):
             # Filter and sort stays for current subject
             subject_stays = stays[stays['subject_id'] == subject_id].copy()
             subject_stays = subject_stays.sort_values(by='intime')  # Chronological order
+
+            # Add the number of previous hospital admissions as a feature
+            hosp_change = (subject_stays['hadm_id'] != subject_stays['hadm_id'].shift()).astype(int)
+            hosp_change.iloc[0] = 0  # Hospital admission change event yields 1 at change index
+            subject_stays['prev_admit'] = np.cumsum(hosp_change!=0)
+
+            # Adjust age based on anchor year
+            subject_stays['age'] = subject_stays['age'] + (subject_stays['admittime'].dt.year - subject_stays['anchor_year'])
+
+            # For stay_id duplicates, keep only the first instance
+            subject_stays = subject_stays.drop(['seq_num', 'icd_code', 'icd_version', 'long_title'], axis=1).drop_duplicates(subset='stay_id', keep='first')
             
             # Save to subject's stays.csv file
             output_file = os.path.join(subject_dir, 'stays.csv')

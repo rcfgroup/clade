@@ -1,6 +1,8 @@
 """
 Reviewed on Tue October 21 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 The code splits the whole dataset into training and testing sets located within the directory containing patient folders. 

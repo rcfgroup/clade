@@ -376,7 +376,7 @@ def assemble_episodic_data(stays):
         raise TypeError("assemble_episodic_data(): Stays must be pandas DataFrames")
     
     # Check for required columns in stays
-    required_stays_columns = ['stay_id', 'age', 'los', 'mortality', 'gender', 'race', 'insurance', 'language', 'marital_status']
+    required_stays_columns = ['stay_id', 'hadm_id', 'age', 'los', 'mortality', 'deterioration', 'gender', 'race', 'insurance', 'language', 'marital_status', 'prev_admit']
     missing_stays = [col for col in required_stays_columns if col not in stays.columns]
     if missing_stays:
         raise KeyError(f"assemble_episodic_data(): Missing required columns in stays: {missing_stays}")
@@ -385,10 +385,13 @@ def assemble_episodic_data(stays):
     length_of_hospital_stay = (stays.dischtime - stays.admittime).dt.total_seconds() / (24 * 3600.0)
     data = {
         'Icustay': stays.stay_id, 
+        'Hospstay': stays.hadm_id,
+        'Previous': stays.prev_admit,
         'Age': stays.age, 
         'Length of Hosp Stay': length_of_hospital_stay,
         'Length of ICU Stay': stays.los,
-        'Mortality': stays.mortality
+        'Mortality': stays.mortality,
+        'Deterioration': stays.deterioration
     }
     
     # Add transformed demographic features
@@ -406,9 +409,9 @@ def assemble_episodic_data(stays):
     data = pd.DataFrame(data).set_index('Icustay')
     
     # Reorder columns for consistent output
-    data = data[['Ethnicity', 'Gender', 'Age', 'Height', 'Weight', 'Insurance', 'Language', 'Status', 'Length of Hosp Stay', 'Length of ICU Stay', 'Mortality']]
+    data = data[['Hospstay', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 'Length of ICU Stay', 'Mortality', 'Deterioration']]
     
-    # Merge with diagnosis labels
+    # Return
     return data
 
 
@@ -727,6 +730,10 @@ def remove_outliers_for_variable(events, variable, ranges):
     # Get events for this variable
     variable_mask = (events.variable == variable)
     variable_events = events.loc[variable_mask, 'value'].copy()
+
+    # Convert to numeric
+    if not pd.api.types.is_numeric_dtype(variable_events):
+        variable_events = pd.to_numeric(variable_events, errors='coerce')
     
     # Apply outlier handling
     # Values outside outlier range → NaN (extreme outliers)

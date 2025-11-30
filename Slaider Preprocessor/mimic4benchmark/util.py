@@ -13,6 +13,11 @@ into Python 3.
 """
 
 import pandas as pd
+import numpy as np
+import platform
+import pickle
+import json
+import os
 
 def dataframe_from_csv(path, header=0, index_col=0):
     """

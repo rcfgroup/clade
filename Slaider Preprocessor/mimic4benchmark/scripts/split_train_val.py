@@ -1,6 +1,8 @@
 """
 Reviewed on Thu October 23 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 The code splits the original training dataset into separate training and validation datasets for any of the ML tasks. 
