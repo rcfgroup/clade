@@ -24,7 +24,7 @@ random.seed(49297)
 from tqdm import tqdm
 
 
-def process_partition(args, partition, sample_rate=2.0, shortest_length=0.0, eps=1e-6):
+def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
     """
     Processes a dataset partition to create time-series samples for remaining length of stay prediction
     using dynamic sampling throughout each patient's ICU stay.
@@ -40,7 +40,6 @@ def process_partition(args, partition, sample_rate=2.0, shortest_length=0.0, eps
             - root_path: Input directory containing raw data partitions
             - output_path: Output directory for processed data
         partition: Dataset partition to process ('train' or 'test')
-        sample_rate: Time interval in hours between prediction points (default: 2.0)
         shortest_length: Minimum time from ICU admission for first prediction point (default: 0.0)
         eps: Tolerance for floating-point comparisons (default: 1e-6)
     
@@ -109,7 +108,7 @@ def process_partition(args, partition, sample_rate=2.0, shortest_length=0.0, eps
                 # Extract timestamps from each line (first column)
                 event_times = [float(line.split(',')[0]) for line in ts_lines]
 
-                # Filter time-series events to only include those within the ICU stay duration
+                # Filter time-series events to only include those within the hospital stay duration
                 ts_lines = [line for (line, t) in zip(ts_lines, event_times)
                             if -eps < t < los + eps]
                 event_times = [t for t in event_times
@@ -121,11 +120,10 @@ def process_partition(args, partition, sample_rate=2.0, shortest_length=0.0, eps
                     continue
 
                 # Generate prediction time points throughout the ICU stay
-                sample_times = np.arange(0.0, los + eps, sample_rate)
+                sample_times = event_times
                 
                 # Filter prediction points: must be after shortest_length and first measurement
                 sample_times = list(filter(lambda x: x > shortest_length, sample_times))
-                sample_times = list(filter(lambda x: x > event_times[0], sample_times))
 
                 # Write filtered time-series data to output file (only once per patient-stay)
                 output_ts_filename = patient + "_" + ts_filename

@@ -325,7 +325,7 @@ def add_hours_elapsed_to_events(events, reference_time, remove_charttime=True):
     try:
         # Calculate hours elapsed since reference time
         time_delta = events_with_hours.charttime - reference_time
-        events_with_hours['HOURS'] = time_delta.dt.total_seconds() / 3600.0  # More efficient than apply
+        events_with_hours['Hours'] = time_delta.dt.total_seconds() / 3600.0  # More efficient than apply
     except Exception as e:
         raise ValueError(f"Failed to calculate hours elapsed: {e}")
     

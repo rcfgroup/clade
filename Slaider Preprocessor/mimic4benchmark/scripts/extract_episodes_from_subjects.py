@@ -28,6 +28,7 @@ from mimic4benchmark.subject import read_stays, read_diagnoses, read_events, get
 from mimic4benchmark.subject import convert_events_to_timeseries, get_first_valid_from_timeseries
 from mimic4benchmark.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events, remove_outliers_for_variable, read_variable_ranges
 from mimic4benchmark.preprocessing import assemble_episodic_data
+from mimic4benchmark.util import ClinicalDataNormalizer
 import numpy as np
 
 """
@@ -49,6 +50,10 @@ parser.add_argument('--variable_map_file', type=str,
 parser.add_argument('--reference_range_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/variable_ranges.csv'),
                     help='CSV containing reference ranges for variables.')
+# Supply the path to the file which determines the normalization/discretization parameters
+parser.add_argument('--normalizer_config_file', type=str,
+                    default=os.path.join(os.path.dirname(__file__), '../resources/normalizer_config.json'),
+                    help='Json containing discretization and normalization parameters.')
 
 # Parse arguments, ignoring any unrecognized options (useful for integration)
 args, _ = parser.parse_known_args()
@@ -65,6 +70,8 @@ var_range = read_variable_ranges(args.reference_range_file)                     
 """
 Creating Episode-Based Files for Patients/Subjects
 """
+# Create a normalizer object
+normalizer = ClinicalDataNormalizer(config_path=args.normalizer_config_file)
 
 # Loop over subject directories
 for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting episode-based files'):
@@ -128,8 +135,25 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
             # Skip this stay if not events are found for it
             continue
 
-        # Convert event timestamps to hours elapsed since hospital admission time
-        episode = add_hours_elapsed_to_events(episode, admittime).set_index('HOURS').sort_index(axis=0)
+        # Add pulse pressure and Hours to the features
+        episode['Pulse blood pressure'] = episode['Systolic blood pressure'] - episode['Diastolic blood pressure'] 
+        episode = add_hours_elapsed_to_events(episode, admittime)
+
+        # Sort episodic time series columns then normalize
+        """
+            - Empty string "" sorts before all other strings
+
+            - So "Hours" → "" → appears first in sorted list
+
+            - Other columns sort alphabetically: 'BloodPressure', 'HeartRate', 'Temp'
+        """
+        columns = list(episode.columns)
+        columns_sorted = sorted(columns, key=(lambda x: "" if x == "Hours" else x))
+        episode = episode[columns_sorted]
+        episode = normalizer.transform(episode, end=None)
+        
+        # Make "Hours" the df index, then add first measured height and weight to episodic data
+        episode = episode.set_index('Hours').sort_index(axis=0)
         if stay_id in episodic_data.index:
             # Add weight and height to episodic characteristic data by using the stay ID key
             episodic_data.loc[stay_id, 'Weight'] = get_first_valid_from_timeseries(episode, 'Weight')
@@ -140,17 +164,6 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
                                                                               'episode{}.csv'.format(i+1)),
                                                                  index_label='Icustay')
         
-        # Sort episodic time series columns then save to csv file in the patient's directory
-        """
-            - Empty string "" sorts before all other strings
-
-            - So "Hours" → "" → appears first in sorted list
-
-            - Other columns sort alphabetically: 'BloodPressure', 'HeartRate', 'Temp'
-        """
-        episode['Pulse blood pressure'] = episode['Systolic blood pressure'] - episode['Diastolic blood pressure'] # Add pulse pressure to the features
-        columns = list(episode.columns)
-        columns_sorted = sorted(columns, key=(lambda x: "" if x == "Hours" else x))
-        episode = episode[columns_sorted]
+        # Save episode to csv file in the patient's directory
         episode.to_csv(os.path.join(args.subjects_root_path, subject_dir, 'episode{}_timeseries.csv'.format(i+1)),
                        index_label='Hours')

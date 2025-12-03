@@ -1,15 +1,18 @@
 """
 Reviewed on Fri October 10 2025
 
+Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
+
 Description:
 
 This code defines utility functions for other banchmark creation scripts. 
-The original code was written in Python 2 and adapted by the reviewer 
-into Python 3.
 
-@supervisor: Rob Free
-@reviewer: Samer Ahmed
-@affiliation: Univesity of Leicester
+The original code was written in Python 2 and adapted by the reviewer into Python 3.
+
+@reviewer: Samer Ahmed (sama11@leicester.ac.uk)
+@supervisor: Rob Free (rob.free@leicester.ac.uk)
+@project: Slaider 
+@affiliation: School of Computing and Mathematical Sciences, Univesity of Leicester
 """
 
 import pandas as pd
@@ -46,3 +49,160 @@ def dataframe_from_csv(path, header=0, index_col=0):
         raise FileNotFoundError(f"CSV file not found at: {path}")
     except pd.errors.EmptyDataError:
         raise ValueError(f"CSV file is empty: {path}")
+
+class ClinicalDataNormalizer:
+    """
+    This class implements discretization and normalization of dataset task files into CSVs with well-defined time samples.
+
+    Developer:
+        Samer A. Mohamed.
+    """  
+    def __init__(self, config_path, timestep=2.0, impute_strategy='previous',
+                 start_time='zero'):
+        """
+        Class constructor: initializes class parameters.
+        
+        Args:
+            config_path (str): Path to the configuration file.
+            timestep (float): Time step in hours.
+            impute_strategy (str): Missing value imputation strategy.
+            start_time (str): Reference time.
+            
+        Returns:
+            N/A.
+                
+        Raises:
+            N/A.
+
+        Reviewer:
+            Samer A. Mohamed
+        """
+        # Load configuration from JSON file for medical variable definitions
+        with open(config_path) as f:
+            config = json.load(f)
+            self._is_categorical_channel = config['is_categorical_channel']                                     # Flag indicating which variables are categorical vs continuous
+            self._possible_values = config['possible_values']                                                   # Possible values for categorical variables (e.g., GCS: [3, 4, ..., 15])
+            self._normal_values = config['normal_values']                                                       # Normal/default values for imputation (e.g., normal HR = 72)
+            self._normalization_params = config['normalization_params']                                         # Normalization parameters
+            self._id_to_channel = config["id_to_channel"]                                                       # numerical ID to string channels
+
+        # Discretization parameters
+        self._timestep = timestep                                                                               # Time bin size in hours (e.g., 0.8 = 48 minutes)
+        self._start_time = start_time                                                                           # Time reference: 'zero' or 'relative'
+        self._impute_strategy = impute_strategy                                                                 # How to handle missing data: 'zero', 'normal_value', 'previous', 'next'
+
+        # Initialize statistics counters for monitoring discretization quality
+        self._total_cells_sum = 0                                                                               # Number of cells (after filling)
+        self._empty_cells_sum = 0                                                                               # Number of empty cells (before filling)
+        self._bin_measurements_sum = 0                                                                          # Cumulative repeated measurements 
+
+    def transform(self, X, end=None):
+        """
+        Convert irregular time-series medical data into regular time bins.
+        
+        Args:
+            X (pd.df): Dataframe containing time-series data [[time, val1, val2, ...], ...]
+            end (float): Optional end time for binning, defaults to max observed time
+        
+        Returns:
+            X_encoded (pd.df): Discretized output dataframe
+        """
+
+        # First header must be "Hours" (timestamps)
+        assert X.columns[0] == "Hours"
+        assert all(col in self._id_to_channel for col in X.columns[1:])                                         # Skip Hours
+
+        # Find violations where timestamps don't increase
+        eps = 1e-6
+        if (np.diff(X["Hours"].astype(float).values) <= -eps).any():
+            raise AssertionError(f"error from transform(): Timestamps must be strictly increasing.")
+
+        # Determine time reference point for binning
+        if self._start_time == 'relative':
+            first_time = X["Hours"].astype(float).iloc[0]                                                       # Use first measurement as time zero
+        elif self._start_time == 'zero':
+            first_time = 0.0                                                                                    # Use absolute zero as reference
+        else:
+            raise ValueError("start_time is invalid")
+
+        # Adjust time stamps through temporal approximations or binning 
+        X['Hours'] = (X['Hours'].astype(float).values/self._timestep).astype(int) * self._timestep
+
+        # Define aggregation: last non-null value for each column except 'Hours'
+        def last_non_null(series):
+            # Drop NaN values and get last if exists, else NaN
+            non_null = series.dropna()
+            self._bin_measurements_sum += len(non_null)
+            return non_null.iloc[-1] if len(non_null) > 0 else np.nan
+
+        # Apply aggregation
+        X = X.groupby('Hours', as_index=False).agg({
+            col: last_non_null for col in X.columns if col != 'Hours'
+        })
+
+        # Apply time limit
+        if end is not None:
+            X = X[X['Hours'] <= end-first_time]
+
+        # Empty bins statistic
+        self._empty_cells_sum += X.isna().sum().sum()                                                           # Increment the number of empty cells
+        self._total_cells_sum += X.size                                                                         # Increment the total number of cells
+
+        # Impute missing values
+        if self._impute_strategy == 'previous':
+            X = X.ffill()                                                                                       # Forward fill
+            X = X.bfill()                                                                                       # Backward fill fallback
+        elif self._impute_strategy == 'next':
+            X = X.bfill()                                                                                       # Backward fill
+            X = X.ffill()                                                                                       # Forward fill fallback
+        elif self._impute_strategy == 'normal_value':
+            for channel in X.columns[1:]:
+                X[channel] = X[channel].fillna(self._normal_values[channel])                                    # Fill missing values
+        elif self._impute_strategy == 'zero':
+            X = X.fillna(0.0)                                                                                   # Fill with zeros    
+        else:
+            raise ValueError("error from transform(): Impute strategy is invalid")
+
+        # One-hot encoding for categorical variables
+        categorical_headers = []                                                                                # Identify which headers are categorical
+        continuous_headers = []                                                                                 # Identify which headers are continuous
+        for header in X.columns:
+            if header in self._is_categorical_channel:
+                if self._is_categorical_channel[header]:
+                    categorical_headers.append(header)
+                else:
+                    continuous_headers.append(header)
+        
+        # Create base DataFrame
+        if categorical_headers:
+            X_encoded = pd.get_dummies(X, columns=categorical_headers, dtype=int)
+        else:
+            X_encoded = X.copy()  
+
+        # Apply normalization
+        for header in continuous_headers:
+            X_encoded[header] = X_encoded[header].astype(float)
+            X_encoded[header] = (X_encoded[header] - self._normalization_params[header]['mean']) / self._normalization_params[header]['std']
+
+        return X_encoded
+
+    def print_statistics(self):
+        """Print discretization quality statistics"""
+        print("statistics of discretizer:")
+        
+        # Check if any data processed
+        if self._total_cells_sum == 0:
+            print("\tNo data processed yet")
+            return
+        
+        # Empty cells percentage
+        empty_percent = 100.0 * self._empty_cells_sum / self._total_cells_sum
+        print(f"\taverage empty cells after binning = {empty_percent:.2f} percent")
+        
+        # Measurements per bin (avoid divide by zero)
+        non_empty_cells = self._total_cells_sum - self._empty_cells_sum
+        if non_empty_cells > 0:
+            avg_measurements = self._bin_measurements_sum / non_empty_cells
+            print(f"\taverage measurements per non-empty cell = {avg_measurements:.2f}")
+        else:
+            print(f"\taverage measurements per bin = N/A (no non-empty cells)")

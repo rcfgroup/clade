@@ -12,6 +12,7 @@
     "Height",
     "Mean blood pressure",
     "Oxygen saturation",
+    "Pulse blood pressure",
     "Respiratory rate",
     "Systolic blood pressure",
     "Temperature",
@@ -31,6 +32,7 @@
     "Height": false,
     "Mean blood pressure": false,
     "Oxygen saturation": false,
+    "Pulse blood pressure": false,
     "Respiratory rate": false,
     "Systolic blood pressure": false,
     "Temperature": false,
@@ -116,6 +118,9 @@
     "Oxygen saturation": [
 
     ],
+    "Pulse blood pressure": [
+
+    ],
     "Respiratory rate": [
 
     ],
@@ -145,10 +150,31 @@
     "Height": "170.0",
     "Mean blood pressure": "77.0",
     "Oxygen saturation": "98.0",
+    "Pulse blood pressure": "59",
     "Respiratory rate": "19",
     "Systolic blood pressure": "118.0",
     "Temperature": "36.6",
     "Weight": "81.0",
     "pH": "7.4"
+  },
+  "normalization_params": {
+    "Capillary refill rate": [],
+    "Diastolic blood pressure": {"mean": 75.0, "std": 15.0}, 
+    "Fraction inspired oxygen": {"mean": 0.0, "std": 1.0},
+    "Glascow coma scale eye opening": [], 
+    "Glascow coma scale motor response": [],
+    "Glascow coma scale total": [],
+    "Glascow coma scale verbal response": [],
+    "Glucose": {"mean": 120.0, "std": 50.0},
+    "Heart Rate": {"mean": 80.0, "std": 20.0}, 
+    "Height": {"mean": 170.0, "std": 10.0}, 
+    "Mean blood pressure": {"mean": 90.0, "std": 20.0}, 
+    "Oxygen saturation": {"mean": 96.0, "std": 4.0},
+    "Pulse blood pressure": {"mean": 45.0, "std": 15},
+    "Respiratory rate": {"mean": 18.0, "std": 6.0},
+    "Systolic blood pressure": {"mean": 120.0, "std": 25.0},
+    "Temperature": {"mean": 37.0, "std": 0.8},
+    "Weight": {"mean": 75.0, "std": 15},
+    "pH": {"mean": 7.40, "std": 0.08}
   }
 }
