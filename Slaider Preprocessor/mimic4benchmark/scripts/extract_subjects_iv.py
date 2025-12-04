@@ -16,9 +16,7 @@ The original code was written in Python 2 and adapted by the reviewer into Pytho
 """
 
 import argparse
-import yaml
 from mimic4benchmark.mimic4csv import *
-from mimic4benchmark.preprocessing import add_hcup_ccs_2015_groups, make_phenotype_label_matrix
 from mimic4benchmark.util import dataframe_from_csv
 import numpy as np
 
@@ -39,15 +37,6 @@ parser.add_argument('output_path', type=str,
 parser.add_argument('--event_tables', '-e', type=str, nargs='+',
                    default=['icu/outputevents.csv', 'icu/chartevents.csv', 'hosp/labevents.csv'],
                    help='Clinical event tables to process. Can specify multiple tables.')
-
-# File path arguments with default locations relative to script
-parser.add_argument('--phenotype_definitions', '-p', type=str,
-                   default=os.path.abspath(os.path.join(os.path.dirname(__file__), '../resources/hcup_ccs_2015_definitions.yaml')),
-                   help='YAML file containing phenotype definitions and ICD code mappings.')
-
-parser.add_argument('--itemids_file', '-i', type=str,
-                   default=os.path.join(os.path.dirname(__file__), '../resources/itemid_to_variable_map.csv'),
-                   help='CSV file mapping ITEMIDs to standardized variable names.')
 
 # Parse arguments, ignoring any unrecognized options (useful for integration)
 args, _ = parser.parse_known_args()
@@ -102,7 +91,7 @@ Read and Preprocess diagnosis Files to produce diagnoses csv files and phenotype
 # Read diagnosis descriptions and the diagnoses table
 diagnoses = read_icd_diagnoses_table(f'{args.mimic4_path}/hosp/d_icd_diagnoses.csv', f'{args.mimic4_path}/hosp/diagnoses_icd.csv')
 
-# Filter the stays based on respiratory/pneumonia-related ICD codes
+# Filter the stays based on respiratory/pneumonia-related ICD codes and add deterioration label
 stays = create_respiratory_diagnoses(stays, diagnoses)
 
 # Write train/test split to resources

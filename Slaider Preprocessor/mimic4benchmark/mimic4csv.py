@@ -903,6 +903,15 @@ def create_respiratory_diagnoses(stays, diagnoses):
 
     # All codes for cardiac arrest
     cardiac_arrest_diagnoses = ['4275', 'I468', 'I469', 'I46', 'I462']
+
+    # Critical admission types
+    critical_admissions = ['EMERGENCY', 'URGENT', 'EW EMER.', 'DIRECT EMER.', 'EW EMER', 
+    'DIRECT EMER']
+
+    # Non critical admission types
+    non_critical_admissions = ['ELECTIVE', 'OBSERVATION ADMIT', 'SURGICAL SAME DAY ADMISSION',
+    'DIRECT OBSERVATION', 'EU OBSERVATION', 'AMBULATORY OBSERVATION', 'EU OBSERVATION 2', 
+    'AMBULATORY SURGERY']
     
     # Filter for respiratory diagnoses
     diagnoses['icd_code'] = diagnoses['icd_code'].str.strip().str.upper()
@@ -928,11 +937,11 @@ def create_respiratory_diagnoses(stays, diagnoses):
     hosp_admits_with_nc_diagnoses = filtered_stays.loc[(~filtered_stays['icd_code'].isin(critical_diagnoses_icd9)) & (~filtered_stays['icd_code'].str.startswith(tuple(critical_diagnoses_icd10))) & \
         (filtered_stays['seq_num'] == 1), 'hadm_id'] # Hospital admissions with no critical diagnoses
     non_critical_initial_diagnosis = filtered_stays['hadm_id'].isin(hosp_admits_with_nc_diagnoses)
-    cond2 = ((filtered_stays['admission_type']=='ELECTIVE') & (filtered_stays['mortality_inhospital'])) | \
-    ((filtered_stays['admission_type']=='EMERGENCY') & (filtered_stays['mortality_inhospital']) & (non_critical_initial_diagnosis)) # Non critical initial diagnosis but eventual death
+    cond2 = ((filtered_stays['admission_type'].isin(non_critical_admissions)) & (filtered_stays['mortality_inhospital'])) | \
+    ((filtered_stays['admission_type'].isin(critical_admissions)) & (filtered_stays['mortality_inhospital']) & (non_critical_initial_diagnosis)) # Non critical initial state but eventual death
     hosp_admits_with_cardiac_arrest = filtered_stays.loc[(filtered_stays['icd_code'].isin(cardiac_arrest_diagnoses)) \
         , 'hadm_id'] # Hospital admissions with cardiac arrests incident
-    cond3 = filtered_stays['hadm_id'].isin(hosp_admits_with_cardiac_arrest)
+    cond3 = filtered_stays['hadm_id'].isin(hosp_admits_with_cardiac_arrest) # Cardiac arrest incident during hospitalization
     deterioration_mask = (cond1) | (cond2) | (cond3) # Deterioration boolean mask
     filtered_stays['deterioration'] = 0
     filtered_stays.loc[deterioration_mask, 'deterioration'] = 1

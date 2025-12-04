@@ -5,7 +5,7 @@ Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
 
 Description:
 
-The code extracts training and testing datasets for length of stay regression task. 
+The code extracts training and testing datasets for mortality, deterioration, and length of stay prediction/regression tasks. 
 
 The original code was written in Python 2 and adapted by the reviewer into Python 3.
 
@@ -24,15 +24,15 @@ random.seed(49297)
 from tqdm import tqdm
 
 
-def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
+def process_partition(args, partition, shortest_length=0.0, eps=1e-6, n_hours=4):
     """
-    Processes a dataset partition to create time-series samples for remaining length of stay prediction
-    using dynamic sampling throughout each patient's ICU stay.
+    Processes a dataset partition to create time-series samples for mortality, deterioration and remaining 
+    length of stay prediction using dynamic sampling throughout each patient's ICU stay.
     
     For each patient, this function:
     1. Reads patient time-series data and metadata
     2. Samples prediction points throughout the ICU stay at regular intervals
-    3. Calculates remaining length of stay for each prediction point
+    3. Calculates remaining length of stay for each prediction point, and adds mortality and deterioration labels
     4. Creates multiple training samples from each patient stay at different time points
     
     Args:
@@ -42,10 +42,11 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
         partition: Dataset partition to process ('train' or 'test')
         shortest_length: Minimum time from ICU admission for first prediction point (default: 0.0)
         eps: Tolerance for floating-point comparisons (default: 1e-6)
+        n_hours: Minimum required length of ICU stay in hours (default: 4)
     
     Outputs:
         - Time-series CSV files in output_dir
-        - listfile.csv containing samples with prediction times and remaining LOS labels
+        - listfile.csv containing samples with prediction times and labels
 
     Reviewer:
         Samer A. Mohamed
@@ -56,14 +57,14 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
     if not os.path.exists(output_dir):
         os.mkdir(output_dir)
 
-    # List to store processed samples: (filename, Icustay, Hospstay, Previous, Ethnicity, Gender, Age, Insurance, Language, Status, remaining_LOS)
+    # List to store processed samples: (filename, Icustay, Hospstay, Previous, Ethnicity, Gender, Age, Insurance, Language, Status, Mortality, Detrioration, Remaining_LOS)
     xty_triples = []
     
     # Get list of patient folders (filtered to only numeric directory names)
     patients = list(filter(str.isdigit, os.listdir(os.path.join(args.root_path, partition))))
     
     # Process each patient in the partition
-    for patient in tqdm(patients, desc='Iterating over patients in {} for length of stay task'.format(partition)):
+    for patient in tqdm(patients, desc='Iterating over patients in {} for prediction tasks'.format(partition)):
         patient_folder = os.path.join(args.root_path, partition, patient)
         
         # Find all time-series files for this patient (files containing "timeseries" in name)
@@ -91,13 +92,20 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
                 insurance = label_df['Insurance'].iloc[0]
                 language = label_df['Language'].iloc[0]
                 status = label_df['Status'].iloc[0]
+                mortality = int(label_df.iloc[0]["Mortality"])
+                deterioration = int(label_df.iloc[0]["Deterioration"])
                 
-                # Calculate hospital length of stay in hours (convert from days)
-                los = 24.0 * label_df.iloc[0]['Length of Hosp Stay']  # in hours
+                # Calculate hospital/ICU length of stay in hours (convert from days)
+                los_hosp = 24.0 * label_df.iloc[0]['Length of Hosp Stay']  # in hours
+                los_icu = 24.0 * label_df.iloc[0]['Length of ICU Stay']    # in hours
                 
-                # Skip patients with missing length of stay
-                if pd.isnull(los):
+                # Skip patients with missing lengths of stay
+                if pd.isnull(los_hosp) or pd.isnull(los_icu):
                     print("\n\t(length of stay is missing)", patient, ts_filename)
+                    continue
+
+                # Filter: Only include patients with ICU length of stay >= n_hours
+                if los_icu < n_hours - eps:
                     continue
 
                 # Read and process time-series data
@@ -110,9 +118,9 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
 
                 # Filter time-series events to only include those within the hospital stay duration
                 ts_lines = [line for (line, t) in zip(ts_lines, event_times)
-                            if -eps < t < los + eps]
+                            if -eps < t < los_hosp + eps]
                 event_times = [t for t in event_times
-                               if -eps < t < los + eps]
+                               if -eps < t < los_hosp + eps]
 
                 # Skip if no measurements remain after time filtering
                 if len(ts_lines) == 0:
@@ -123,7 +131,7 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
                 sample_times = event_times
                 
                 # Filter prediction points: must be after shortest_length and first measurement
-                sample_times = list(filter(lambda x: x > shortest_length, sample_times))
+                sample_times = list(filter(lambda x: x >= shortest_length, sample_times))
 
                 # Write filtered time-series data to output file (only once per patient-stay)
                 output_ts_filename = patient + "_" + ts_filename
@@ -132,12 +140,12 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
                     for line in ts_lines:
                         outfile.write(line)
 
-                # Create samples for each prediction time point with remaining LOS as label
+                # Create samples for each prediction time point with mortality, deterioration and remaining LOS as labels
                 for t in sample_times:
                     # Calculate remaining length of stay from prediction time
                     remaining_los = los - t
                     xty_triples.append((output_ts_filename, t, icustay, hospstay, previous, ethnicity, gender, age, 
-                    insurance, language, status, remaining_los))
+                    insurance, language, status, mortality, deterioration, remaining_los))
 
     # Print processing statistics
     print("Number of created samples:", len(xty_triples))
@@ -148,20 +156,20 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6):
     if partition == "test":
         xty_triples = sorted(xty_triples)
 
-    # Create listfile.csv containing all sample metadata with prediction times and remaining LOS
+    # Create listfile.csv containing all sample metadata with prediction times, mortality, deterioration and remaining LOS
     with open(os.path.join(output_dir, "listfile.csv"), "w") as listfile:
-        listfile.write('episode_file,period_length,stay_id,hadm_id,prev_admit,race,gender,age,insurance,language,status,y_true\n')
+        listfile.write('episode_file,period_length,stay_id,hadm_id,prev_admit,race,gender,age,insurance,language,status,y_m,y_d,y_los\n')
         for (x, t, icustay, hospstay, previous, ethnicity, gender, age, 
-                    insurance, language, status, remaining_los) in xty_triples:
-            listfile.write('{},{:.6f},{},{},{},{},{},{},{},{},{},{:.6f}\n'.format(x, t, icustay, hospstay, previous, ethnicity, gender, age, 
-                    insurance, language, status, remaining_los))
+                    insurance, language, status, mortality, deterioration, remaining_los) in xty_triples:
+            listfile.write('{},{:.6f},{},{},{},{},{},{},{},{},{},{:d},{:d},{:.6f}\n'.format(x, t, icustay, hospstay, previous, ethnicity, gender, age, 
+                    insurance, language, status, mortality, deterioration, remaining_los))
 
 def main():
     """
     Main Script
     """
     # Create command-line argument parser for data splitting script
-    parser = argparse.ArgumentParser(description="Create data for length of stay prediction task.")
+    parser = argparse.ArgumentParser(description="Create data for mortality, deterioration and length of stay prediction tasks.")
     # Root path: patients' directory
     parser.add_argument('root_path', type=str, help="Path to root folder containing train and test sets.")
     # Output path: directory to store training and testing datasets for machine learning

@@ -106,17 +106,18 @@ def main():
 
         # We drop all events for which hadm_id is not listed in stays.csv -- since there is no way to know the targets of that stay (for example mortality)
         no_hadm_in_stay += (merged_df['_merge'] == 'left_only').sum()
-        merged_df = merged_df[merged_df['_merge'] == 'both']                                                               # Keep only merges that have been successful in both files using h_adm ID
+        merged_df = merged_df[merged_df['_merge'] == 'both'].reset_index(drop=True)                                        # Keep only merges that have been successful in both files using h_adm ID
 
         # Drop instances of repetition due to many-to-many combinations for non-empty stay IDs (no data loss here)
         shared_icu_stay_id_idx = merged_df['stay_id'].isin(merged_df['stay_id_r'])
         rep_idx = (~merged_df['stay_id'].isnull()) & (merged_df['stay_id'] != merged_df['stay_id_r']) & (shared_icu_stay_id_idx)
-        merged_df = merged_df[~rep_idx]
+        merged_df = merged_df[~rep_idx].reset_index(drop=True)
         
         # Drop instances of repetition due to many-to-many cominations for non-empty stay IDs but due to stay IDs in events that do not exist in stays
+        shared_icu_stay_id_idx = merged_df['stay_id'].isin(merged_df['stay_id_r'])
         missing_icu_in_stays_idx = (~merged_df['stay_id'].isnull()) & (merged_df['stay_id'] != merged_df['stay_id_r']) & (~shared_icu_stay_id_idx)
         icustay_missing_in_stays += events_df['stay_id'].isin(merged_df.loc[missing_icu_in_stays_idx, 'stay_id'].unique()).sum()
-        merged_df = merged_df[~missing_icu_in_stays_idx]
+        merged_df = merged_df[~missing_icu_in_stays_idx].reset_index(drop=True)
 
         # if stay_id is empty in events.csv but not in stays.csv, we try to recover it
         # we exclude all events for which we could not recover stay_id

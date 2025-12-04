@@ -50,6 +50,7 @@ parser.add_argument('--variable_map_file', type=str,
 parser.add_argument('--reference_range_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/variable_ranges.csv'),
                     help='CSV containing reference ranges for variables.')
+
 # Supply the path to the file which determines the normalization/discretization parameters
 parser.add_argument('--normalizer_config_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/normalizer_config.json'),
@@ -167,3 +168,6 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         # Save episode to csv file in the patient's directory
         episode.to_csv(os.path.join(args.subjects_root_path, subject_dir, 'episode{}_timeseries.csv'.format(i+1)),
                        index_label='Hours')
+
+# Print discretization/normalization statistics
+normalizer.print_statistics()

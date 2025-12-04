@@ -197,7 +197,7 @@ class ClinicalDataNormalizer:
         
         # Empty cells percentage
         empty_percent = 100.0 * self._empty_cells_sum / self._total_cells_sum
-        print(f"\taverage empty cells after binning = {empty_percent:.2f} percent")
+        print(f"\tEmpty cells % after binning = {empty_percent:.2f}%")
         
         # Measurements per bin (avoid divide by zero)
         non_empty_cells = self._total_cells_sum - self._empty_cells_sum
