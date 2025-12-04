@@ -5,7 +5,7 @@ Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
 
 Description:
 
-This code defines a number of methods used to load the raw csv files from MIMIC-IV dataset and store them in specialized dataframes.
+This code defines a number of methods used to handle raw datset csv files and store them in specialized dataframes.
 
 The original code was written in Python 2 and adapted by the reviewer into Python 3.
 
@@ -235,40 +235,6 @@ def read_icd_diagnoses_table(path_to_description, path_to_diagnoses):
 
     return diagnoses
 
-def temporal_train_test_split(stays, val_size=0.16, test_size=0.2, date_col='admittime'):
-    """
-    Temporal split function: Returns patient IDs for train/validation/test splits.
-
-    Args:
-        stays (df): Stays data frame.
-        val_size (float): Validation split size.
-        test_size (float): Test split size.
-        date_col (str): Date column.
-
-    Returns:
-        split_df (df): Dataframe containing boolean states for train/validation/test.
-
-    Raises:
-        N/A.
-
-    Developer:
-        Samer A. Mohamed.
-    """
-    # Get unique patients with their first admission date
-    split_df = stays.groupby('subject_id')[date_col].min().reset_index()
-    
-    # Sort by admission date (chronological order)
-    split_df = split_df.sort_values(date_col)
-    split_df['test_or_not'] = 0
-    split_df['val_or_not'] = 0
-
-    # Split patients temporally - use iloc for positional indexing
-    test_split_idx = int(len(split_df) * (1 - test_size))
-    val_split_idx = int(len(split_df) * (1 - (test_size + val_size)))
-    split_df.iloc[test_split_idx:, split_df.columns.get_loc('test_or_not')] = 1
-    split_df.iloc[val_split_idx:test_split_idx, split_df.columns.get_loc('val_or_not')] = 1
-    
-    return split_df[['subject_id', 'test_or_not', 'val_or_not']]
 
 def estimate_row_count(file_path):
     """
@@ -869,7 +835,7 @@ def filter_diagnoses_on_stays(diagnoses, stays):
     return filtered_diagnoses
 
 
-def create_respiratory_diagnoses(stays, diagnoses):
+def pneumonia_handler(stays, diagnoses):
     """
     Stays filtering function: Filters stays to include only respiratory and adds resipratory deterioration to the df.
 

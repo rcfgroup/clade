@@ -16,8 +16,8 @@ The original code was written in Python 2 and adapted by the reviewer into Pytho
 """
 
 import argparse
-from mimic4benchmark.mimic4csv import *
-from mimic4benchmark.util import dataframe_from_csv
+from pipeline.csvParse import *
+from pipeline.util import dataframe_from_csv, temporal_train_test_split
 import numpy as np
 
 """
@@ -92,7 +92,7 @@ Read and Preprocess diagnosis Files to produce diagnoses csv files and phenotype
 diagnoses = read_icd_diagnoses_table(f'{args.mimic4_path}/hosp/d_icd_diagnoses.csv', f'{args.mimic4_path}/hosp/diagnoses_icd.csv')
 
 # Filter the stays based on respiratory/pneumonia-related ICD codes and add deterioration label
-stays = create_respiratory_diagnoses(stays, diagnoses)
+stays = pneumonia_handler(stays, diagnoses)
 
 # Write train/test split to resources
 split_df = temporal_train_test_split(stays)

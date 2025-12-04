@@ -23,12 +23,12 @@ import argparse
 import os
 import sys
 from tqdm import tqdm
-from mimic4benchmark.subject import read_stays, read_diagnoses, read_events, get_events_for_stay,\
+from pipeline.subject import read_stays, read_diagnoses, read_events, get_events_for_stay,\
     add_hours_elapsed_to_events
-from mimic4benchmark.subject import convert_events_to_timeseries, get_first_valid_from_timeseries
-from mimic4benchmark.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events, remove_outliers_for_variable, read_variable_ranges
-from mimic4benchmark.preprocessing import assemble_episodic_data
-from mimic4benchmark.util import ClinicalDataNormalizer
+from pipeline.subject import convert_events_to_timeseries, get_first_valid_from_timeseries
+from pipeline.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events, remove_outliers_for_variable, read_variable_ranges
+from pipeline.preprocessing import assemble_episodic_data
+from pipeline.util import ClinicalDataNormalizer
 import numpy as np
 
 """

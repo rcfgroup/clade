@@ -24,7 +24,7 @@ import re
 import pandas as pd
 import os
 from pandas import DataFrame, Series
-from mimic4benchmark.util import dataframe_from_csv
+from pipeline.util import dataframe_from_csv
 
 ###############################
 # Non-time series preprocessing

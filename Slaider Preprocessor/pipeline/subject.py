@@ -5,7 +5,7 @@ Code sourced from: https://github.com/nyuad-cai/MedFuse/tree/main
 
 Description:
 
-This code defines a number of methods used for subject-based preprocessing.
+This code defines a number of methods used for subject-based processing.
 
 The code is used as a utility for useful data/feature processing for machine learning.
 
@@ -20,7 +20,7 @@ The original code was written in Python 2 and adapted by the reviewer into Pytho
 import numpy as np
 import os
 import pandas as pd
-from mimic4benchmark.util import dataframe_from_csv
+from pipeline.util import dataframe_from_csv
 
 
 def read_stays(subject_path):
