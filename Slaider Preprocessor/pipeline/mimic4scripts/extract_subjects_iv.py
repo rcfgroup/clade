@@ -76,28 +76,28 @@ stays = filter_hosp_stay_duration(stays, min_duration_hrs=4, max_duration_days=1
 stays = filter_admissions_on_nb_icustays(stays, max_nb_stays=np.inf)
 
 # Filter stays records based on patient age (>=min age - <=max age)
-stays = filter_icustays_on_age(stays)
+stays = filter_stays_on_age(stays)
 
 # Identify patients who died in ICU (or 30 days after) and those who did not by assigning a mortality label (true or false)
 stays = add_inunit_mortality_to_icustays(stays, post_duration=30)
 
 # Identify patients who died in Hospital and those who did not by assigning another mortality label (true or false)
-stays = add_inhospital_mortality_to_icustays(stays, post_duration=30)
+stays = add_inhospital_mortality(stays, post_duration=30)
 
 """
-Read and Preprocess diagnosis Files to produce diagnoses csv files and phenotype label matrix
+Read and Preprocess diagnosis Files to produce diagnoses csv files and deterioration
 """
 
 # Read diagnosis descriptions and the diagnoses table
 diagnoses = read_icd_diagnoses_table(f'{args.mimic4_path}/hosp/d_icd_diagnoses.csv', f'{args.mimic4_path}/hosp/diagnoses_icd.csv')
 
 # Filter the stays based on respiratory/pneumonia-related ICD codes and add deterioration label
-stays = pneumonia_handler(stays, diagnoses)
+stays = pneumonia_handler_using_stays_and_diagnoses(stays, diagnoses)
 
 # Write train/test split to resources
 split_df = temporal_train_test_split(stays)
-split_df[['subject_id', 'val_or_not']].to_csv(os.path.join(os.path.dirname(__file__), '../resources', 'valset_iv.csv'), header=False, index=False)
-split_df[['subject_id', 'test_or_not']].to_csv(os.path.join(os.path.dirname(__file__), '../resources', 'testset_iv.csv'), header=False, index=False)
+split_df[['subject_id', 'val_or_not']].to_csv(os.path.join(os.path.dirname(__file__), '../resources', 'valset_iv_mimic4.csv'), header=False, index=False)
+split_df[['subject_id', 'test_or_not']].to_csv(os.path.join(os.path.dirname(__file__), '../resources', 'testset_iv_mimic4.csv'), header=False, index=False)
 
 # Save stays
 stays.to_csv(os.path.join(args.output_path, 'all_stays.csv'), index=False)
@@ -115,10 +115,10 @@ break_up_stays_by_subject(stays, args.output_path, subjects=subjects)
 # Select items to keep from external file in resources (only those related to common respiratory measurements)
 items_to_keep = set([618, 220210, 3603, 224689, 614, 651, 224422, 615, 224690, 51, 220050, 225309, 6701, 455, 220179, 3313, 3315, 442, 3317, 3323, 3321, 224167, 227243, 
     8368, 220051, 225310, 8555, 8441, 220180, 8502, 8440, 8503, 8504, 8507, 8506, 224643, 211, 220045, 3655, 677, 676, 223762, 3654, 678, 223761, 679, 834, 50817, 
-    8498, 220227, 646, 220277, 198, 226707, 226730, 1394, 763, 224639, 226512, 3580, 3693, 3581, 226531, 3582])
+    8498, 220227, 646, 220277, 198, 226707, 226730, 1394, 763, 224639, 226512, 3580, 3693, 3581, 226531, 3582, 226104])
 
 # Save the clinical events per patient in the subject-specific folder
 for table in args.event_tables:
     table_path = os.path.join(f'{args.mimic4_path}', table) 
-    read_events_table_and_break_up_by_subject(table_path, args.output_path, items_to_keep=items_to_keep,
+    read_events_table_and_break_up_by_subject_using_item_id(table_path, args.output_path, items_to_keep=items_to_keep,
                                               subjects_to_keep=subjects)

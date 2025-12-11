@@ -99,7 +99,11 @@ def main():
 
     # Load predefined test set from CSV file
     # File is located in ../resources relative to current script location
-    with open(os.path.join(os.path.dirname(__file__), '../resources/testset_iv.csv'), "r") as test_set_file:
+    if 'capai' in args.subjects_root_path.lower():
+        file_name = "testset_iv_capai.csv"
+    elif 'mimic4'in args.subjects_root_path.lower():
+        file_name = "testset_iv_mimic4.csv"
+    with open(os.path.join(os.path.dirname(__file__), "resources/" + file_name), "r") as test_set_file:
         # Read each line in the test set file
         for line in test_set_file:
             # Split CSV line into patient ID and inclusion flag

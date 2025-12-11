@@ -25,7 +25,7 @@ from pipeline.util import dataframe_from_csv
 
 def read_stays(subject_path):
     """
-    Reads and processes ICU stays data for a single patient.
+    Reads and processes stays data for a single patient.
     
     Loads the stays.csv file for a specific subject, converts datetime columns to proper format,
     and sorts the stays chronologically by admission and discharge times.
@@ -34,9 +34,9 @@ def read_stays(subject_path):
         subject_path (str): Path to the subject's directory containing stays.csv
         
     Returns:
-        pandas.DataFrame: Processed ICU stays data with:
-            - intime: ICU admission datetime
-            - outtime: ICU discharge datetime  
+        pandas.DataFrame: Processed stays data with:
+            - intime: hospital/ICU admission datetime
+            - outtime: hospital/ICU discharge datetime  
             - dod: Date of death datetime
             - deathtime: Hospital-recorded death datetime
             - Stays sorted chronologically by admission then discharge time
@@ -64,7 +64,10 @@ def read_stays(subject_path):
         raise ValueError(f"Failed to read stays CSV file: {e}")
     
     # Validate required columns exist
-    required_columns = ['admittime', 'dischtime', 'intime', 'insurance', 'language', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'mortality_inhospital', 'gender', 'race', 'prev_admit']
+    if 'mimic' in subject_path.lower():
+        required_columns = ['admittime', 'dischtime', 'intime', 'insurance', 'language', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'mortality_inhospital', 'gender', 'race', 'prev_admit']
+    elif 'capai' in subject_path.lower():
+        required_columns = ['admittime', 'dischtime', 'hadm_id', 'deathtime', 'age', 'mortality_inhospital', 'gender', 'race', 'prev_admit', 'deterioration']
     missing_columns = [col for col in required_columns if col not in stays.columns]
     if missing_columns:
         raise KeyError(f"Missing required columns in stays data: {missing_columns}")
@@ -72,17 +75,23 @@ def read_stays(subject_path):
     
     # Convert datetime columns to proper pandas datetime format
     try:
-        stays.intime = pd.to_datetime(stays.intime)
-        stays.outtime = pd.to_datetime(stays.outtime)
+        if 'intime' in stays.columns:
+            stays.intime = pd.to_datetime(stays.intime)
+        if 'outtime' in stays.columns:
+            stays.outtime = pd.to_datetime(stays.outtime)
         stays.admittime = pd.to_datetime(stays.admittime)
         stays.dischtime = pd.to_datetime(stays.dischtime)
-        stays.dod = pd.to_datetime(stays.dod)
+        if 'dod' in stays.columns:
+            stays.dod = pd.to_datetime(stays.dod)
         stays.deathtime = pd.to_datetime(stays.deathtime)
     except Exception as e:
         raise ValueError(f"Failed to convert datetime columns: {e}")
     
     # Sort stays chronologically by admission time (primary) and discharge time (secondary)
-    stays.sort_values(by=['intime', 'outtime'], inplace=True)
+    if 'intime' in stays.columns and 'outtime' in stays.columns:
+        stays.sort_values(by=['intime', 'outtime'], inplace=True)
+    else:
+        stays.sort_values(by=['admittime', 'dischtime'], inplace=True)
     
     return stays
 
@@ -187,51 +196,57 @@ def read_events(subject_path, remove_null=True):
         raise ValueError(f"Failed to read events CSV file: {e}")
     
     # Validate required columns exist
-    required_columns = ['charttime', 'hadm_id', 'stay_id', 'value', 'valuenum']
+    if 'mimic' in subject_path.lower():
+        required_columns = ['charttime', 'hadm_id', 'stay_id', 'value', 'valuenum']
+    elif 'capai' in subject_path.lower():
+        required_columns = ['charttime', 'hadm_id']
+
     missing_columns = [col for col in required_columns if col not in events.columns]
     if missing_columns:
         raise KeyError(f"Missing required columns in events data: {missing_columns}")
     
-    # Remove null values if requested
-    if remove_null:
+    # Remove rows with null values in value column if requested
+    if remove_null and 'value' in events.columns:
         events = events[events.value.notnull()]
     
     # Convert and clean data types
     try:
         events.charttime = pd.to_datetime(events.charttime)
         events.hadm_id = events.hadm_id.fillna(value=-1).astype(int)
-        events.stay_id = events.stay_id.fillna(value=-1).astype(int)
-        events.valuenum = events.valuenum.fillna('').astype(str)
+        if 'stay_id' in events.columns:
+            events.stay_id = events.stay_id.fillna(value=-1).astype(int)
+        if 'valuenum' in events.columns:
+            events.valuenum = events.valuenum.fillna('').astype(str)
     except Exception as e:
         raise ValueError(f"Failed to process events data types: {e}")
     
     return events
 
 
-def get_events_for_stay(events, icustayid, intime=None, outtime=None):
+def get_events_for_stay(events, stayid, intime=None, outtime=None):
     """
-    Filters clinical events for a specific ICU stay, optionally within a time window.
+    Filters clinical events for a specific stay, optionally within a time window.
     
     Extracts all clinical measurements (vitals, labs, outputs) associated with a 
-    particular ICU stay, with optional temporal filtering to focus on specific periods
+    particular stay, with optional temporal filtering to focus on specific periods
     of the stay such as the first 24 hours or pre-discharge period.
     
     Args:
-        events (pandas.DataFrame): Clinical events data with stay_id and charttime columns
-        icustayid (int): ICU stay identifier to filter events
+        events (pandas.DataFrame): Clinical events data with stay ID and charttime columns
+        stayid (int): Stay identifier to filter events
         intime (datetime, optional): Start of time window for filtering
         outtime (datetime, optional): End of time window for filtering
         
     Returns:
         pandas.DataFrame: Filtered events containing only measurements for the 
-                         specified ICU stay, with stay_id column removed
+                         specified stay, with stay identifier column removed
         
     Raises:
         KeyError: If required columns are missing from events DataFrame
         ValueError: If intime/outtime are provided but invalid
         
     Notes:
-        - The stay_id column is removed since all returned events belong to the same stay
+        - The stay identifier column is removed since all returned events belong to the same stay
         - Time filtering is inclusive (events at intime/outtime boundaries are included)
         - If time bounds are provided, only events within the stay AND time window are returned
 
@@ -243,10 +258,12 @@ def get_events_for_stay(events, icustayid, intime=None, outtime=None):
     if not isinstance(events, pd.DataFrame):
         raise TypeError("events must be a pandas DataFrame")
     
-    required_columns = ['stay_id', 'charttime']
-    missing_columns = [col for col in required_columns if col not in events.columns]
-    if missing_columns:
-        raise KeyError(f"Missing required columns in events: {missing_columns}")
+    if ('stay_id' not in events.columns and 'hadm_id' not in events.columns) or \
+        'charttime' not in events.columns:
+        raise KeyError(f"Missing required columns in events: stay identifier and/or charttime are missing")
+
+    # The column header associated with the stay identifier (the first column that contains the substring 'id')
+    events_stay_id = 'stay_id' if 'stay_id' in events.columns else 'hadm_id'
     
     # Validate time parameters if provided
     if (intime is not None and outtime is None) or (intime is None and outtime is not None):
@@ -257,7 +274,7 @@ def get_events_for_stay(events, icustayid, intime=None, outtime=None):
             raise ValueError("intime must be before outtime")
     
     # Filter events for the specified ICU stay
-    stay_mask = (events.stay_id == icustayid)
+    stay_mask = (events[events_stay_id] == stayid)
     
     # Apply time window filtering if provided
     if intime is not None and outtime is not None:
@@ -269,8 +286,8 @@ def get_events_for_stay(events, icustayid, intime=None, outtime=None):
         filtered_events = events[stay_mask]
     
     # Remove stay_id column since it's now redundant (all events are for same stay)
-    if 'stay_id' in filtered_events.columns:
-        filtered_events = filtered_events.drop('stay_id', axis=1)
+    if events_stay_id in filtered_events.columns:
+        filtered_events = filtered_events.drop(events_stay_id, axis=1)
     
     return filtered_events
 

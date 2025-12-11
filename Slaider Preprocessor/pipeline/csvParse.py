@@ -21,6 +21,36 @@ import os
 import pandas as pd
 from tqdm import tqdm
 
+# Global variables
+# ICD-10 codes (MIMIC-IV uses ICD-10)
+icd10_patterns = ['A01', 'A022', 'A202', 'A212', 'A221', 'A310', 'A370', 'A371', 'A430', 
+'A481', 'B012', 'B052', 'B371', 'B380', 'B381', 'B382', 'B390', 'B391', 'B392', 'B583', 
+'B59', 'B778', 'J12', 'J13', 'J14', 'J15', 'J16', 'J17', 'J18', 'J851', 'J852', 'B59']
+
+# ICD-9 codes (for older data or cross-referencing)
+icd9_patterns = ['20', '329', '322', '324', '320', '321', '323', '204', '205', '203', 
+'212', '221', '48284', '1144', '1145', '1363', '4803', '4809', '4822', '48283', '4830', 
+'48289', '48240', '48241', '48242', '48240', '4820', '48232', '4821', '48241', '48242', 
+'48282', '1363']
+
+# All codes for critical initial diagnoses
+critical_diagnoses_icd10 = ['A01', 'A202', 'A212', 'A221', 'A430', 'A481', 'J851',
+'J852', 'J13', 'J14', 'J15']
+critical_diagnoses_icd9 = ['48284', '48283', '48232', '204', '205',
+'203', '320', '322', '324']
+
+# All codes for cardiac arrest
+cardiac_arrest_diagnoses = ['4275', 'I468', 'I469', 'I46', 'I462']
+
+# Critical admission types
+critical_admissions = ['EMERGENCY', 'URGENT', 'EW EMER.', 'DIRECT EMER.', 'EW EMER', 
+'DIRECT EMER']
+
+# Non critical admission types
+non_critical_admissions = ['ELECTIVE', 'OBSERVATION ADMIT', 'SURGICAL SAME DAY ADMISSION',
+'DIRECT OBSERVATION', 'EU OBSERVATION', 'AMBULATORY OBSERVATION', 'EU OBSERVATION 2', 
+'AMBULATORY SURGERY']
+
 
 def read_patients_table(path):
     """
@@ -88,23 +118,24 @@ def read_admissions_table(path):
             - admittime: Admission datetime
             - dischtime: Discharge datetime  
             - deathtime: Death datetime (if occurred during admission)
-            - insurance: Patient insurance type (indicator of wealth)
-            - language: Patient language (indicator of communication quality and socio-economic background)
-            - marital status: Shows the magnitude of family support.
-            - race: Patient ethnicity
+            - .... plus other information that vary across datasets
             
     Raises:
         FileNotFoundError: If the CSV file doesn't exist
         KeyError: If required columns are missing
         ValueError: If datetime conversion fails
     """
-    required_columns = ['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime', 'insurance', 'language', 
-        'marital_status', 'race', 'admission_type']
+    # List required columns for dataset-specific processing
+    if 'mimic' in path.lower():
+        required_columns = ['subject_id', 'hadm_id', 'admittime', 'dischtime', 'deathtime', 'insurance', 'language', 
+            'marital_status', 'race', 'admission_type']
+    elif 'capai' in path.lower():
+        required_columns = ['admission_id', 'episode_diagnoses', 'patient_id', 'admission_date', 'admission_time', 'discharge_date', 
+            'discharge_time', 'date_of_death', 'ethnic_origin', 'sex', 'age_at_admission']
     
     try:
         # Read only necessary columns for efficiency
         admits = pd.read_csv(path, usecols=required_columns)
-        
     except FileNotFoundError:
         raise FileNotFoundError(f"read_admissions_table(): Admissions data file not found: {path}")
     except ValueError as e:
@@ -114,13 +145,42 @@ def read_admissions_table(path):
     # Validate we have all required columns
     missing_cols = set(required_columns) - set(admits.columns)
     if missing_cols:
-        raise KeyError(f"read_admissions_table(): Missing required columns: {missing_cols}")
+        raise KeyError(f"read_admissions_table(): Missing required columns in the raw file: {missing_cols}")
+
+    # Rename columns to obtain a standardized naming convention across datasets
+    mappings = {'admission_id': 'hadm_id',
+    'episode_diagnoses': 'icd_code',
+    'patient_id': 'subject_id',
+    'admission_date': 'admittime',
+    'discharge_date': 'dischtime',
+    'date_of_death': 'deathtime',
+    'ethnic_origin': 'race',
+    'ethnicity': 'race',
+    'sex': 'gender',
+    'age_at_admission': 'age'}
+    admits = admits.rename(columns=mappings)
     
     # Convert datetime columns with error handling
-    datetime_columns = ['admittime', 'dischtime', 'deathtime']
-    for col in datetime_columns:
+    time_date_pairs = [('admission_time', 'admittime'),
+        ('discharge_time', 'dischtime'),
+        ('death_time', 'deathtime')]
+    for col_time, col_date in time_date_pairs:
         try:
-            admits[col] = pd.to_datetime(admits[col])
+            # Convert the original column to pandas datatime format
+            admits[col_date] = pd.to_datetime(admits[col_date].astype(str).str.replace('.0', ''), 
+                                     errors='coerce')
+
+            # Check if admission and discharge times are supplied separately (some datasets display clock time separately from dates)
+            if col_time in admits.columns:
+                # Convert time from HHMM format to timedelta and add to date
+                admits[col_date] = admits.apply(
+                    lambda row: row[col_date] + pd.Timedelta(
+                        hours=int(str(row[col_time]).zfill(4)[:2]),
+                        minutes=int(str(row[col_time]).zfill(4)[2:4])
+                    ) if pd.notna(row[col_date]) and pd.notna(row[col_time]) else row[col_date],
+                    axis=1)
+                admits = admits.drop(col_time, axis=1)  # Drop the time column as it is already merged with the date column
+
         except Exception as e:
             raise ValueError(f"read_admissions_table(): Failed to parse {col} column: {e}")
 
@@ -128,7 +188,7 @@ def read_admissions_table(path):
     admits = admits[admits['admittime'].notnull() & admits['dischtime'].notnull() & (admits['admittime']<=admits['dischtime'])]
     
     # Data quality checks and logging
-    print(f"INFO: Successfully loaded {len(admits)} admission records from MIMIC-IV")
+    print(f"INFO: Successfully loaded {len(admits)} admission records from raw admissions file")
     
     return admits
 
@@ -522,9 +582,9 @@ def merge_on_subject_admission(table1, table2):
     return table1_clean.merge(table2_clean, how='inner', on=['subject_id', 'hadm_id'])
 
 
-def filter_icustays_on_age(stays, min_age=16, max_age=120):
+def filter_stays_on_age(stays, min_age=16, max_age=120):
     """
-    Filters ICU stays based on patient age range.
+    Filters stays based on patient age range.
     
     Commonly used to:
     - Restrict to adult population (min_age=16)
@@ -532,12 +592,12 @@ def filter_icustays_on_age(stays, min_age=16, max_age=120):
     - Focus on specific age groups for clinical research
 
     Args:
-        stays (DataFrame): ICU stays data containing age column.
+        stays (DataFrame): Stays data containing age column.
         min_age (float): Minimum age in years to include.
         max_age (float): Maximum age in years to include.
 
     Returns:
-        DataFrame: Filtered ICU stays containing only patients within age criteria.
+        DataFrame: Filtered stays containing only patients within age criteria.
 
     Raises:
         KeyError: If 'age' column is missing.
@@ -549,14 +609,14 @@ def filter_icustays_on_age(stays, min_age=16, max_age=120):
     
     # Validate input parameters
     if min_age > max_age:
-        raise ValueError(f"filter_icustays_on_age(): min_age ({min_age}) cannot be greater than max_age ({max_age})")
+        raise ValueError(f"filter_stays_on_age(): min_age ({min_age}) cannot be greater than max_age ({max_age})")
     
     if min_age < 0 or max_age < 0:
-        raise ValueError("filter_icustays_on_age(): Age values cannot be negative")
+        raise ValueError("filter_stays_on_age(): Age values cannot be negative")
     
     # Validate that required column exists
     if 'age' not in stays.columns:
-        raise KeyError("add_age_to_icustays(): Required column 'age' not found in ICU stays data")
+        raise KeyError("filter_stays_on_age(): Required column 'age' not found in stays data")
     
     # Store original statistics for reporting
     original_count = len(stays)
@@ -571,30 +631,31 @@ def filter_icustays_on_age(stays, min_age=16, max_age=120):
     
     # Log some basic statistics
     print(f"INFO: Age limiting report ({min_age}:{max_age}):")
-    print(f"  - Number of age-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
-    print(f"  - Age-filtered ICU hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
-    print(f"  - Age-filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
+    if 'stay_id' in filtered_stays:
+        print(f"  - Number of age-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
+    print(f"  - Age-filtered corresponding hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Age-filtered corresponding patients: {filtered_stays.subject_id.unique().shape[0]}")
     
     return filtered_stays
 
 
-def add_inhospital_mortality_to_icustays(stays, post_duration):
+def add_inhospital_mortality(stays, post_duration):
     """
     Identifies patients who died during hospital admission (or shortly after) using multiple death indicators.
     
-    Uses both date of death (DOD) and hospital-recorded death time to capture 
+    Uses both date of death (DOD, if available) and hospital-recorded death time to capture 
     in-hospital mortality events that occurred between admission and discharge.
 
     Args:
-        stays (DataFrame): ICU stays data containing:
+        stays (DataFrame): Stays data containing:
             - admittime: Hospital admission datetime
             - dischtime: Hospital discharge datetime  
-            - dod: Date of death (may be null)
+            - dod: Date of death (may be null or doesn't exist, depending on the dataset)
             - deathtime: Hospital-recorded death datetime (may be null)
         post_duration (int): Post-discharge mortality window in days
 
     Returns:
-        DataFrame: ICU stays with added mortality_inhospital flag (1=died, 0=survived).
+        DataFrame: Stays with added mortality_inhospital flag (1=died, 0=survived).
 
     Raises:
         KeyError: If required time columns are missing.
@@ -605,21 +666,22 @@ def add_inhospital_mortality_to_icustays(stays, post_duration):
     """
     
     # Validate required columns exist
-    required_columns = ['admittime', 'dischtime', 'dod', 'deathtime']
+    required_columns = ['admittime', 'dischtime', 'deathtime']
     missing_columns = [col for col in required_columns if col not in stays.columns]
     if missing_columns:
-        raise KeyError(f"add_inhospital_mortality_to_icustays(): Missing required time columns: {missing_columns}")
+        raise KeyError(f"add_inhospital_mortality(): Missing required time columns: {missing_columns}")
     
     # Ensure datetime columns are properly formatted
     for col in required_columns:
         if not pd.api.types.is_datetime64_any_dtype(stays[col]):
-            raise ValueError(f"add_inhospital_mortality_to_icustays(): Column '{col}' must be datetime type")
+            raise ValueError(f"add_inhospital_mortality(): Column '{col}' must be datetime type")
     
     # Method 1: Check death using official date of death (DOD)
     # Patient died in hospital if DOD exists and falls within admission period (or shortly after)
-    death_by_dod = (stays['dod'].notnull() & 
-                   (stays['admittime'] <= stays['dod']) & 
-                   (stays['dischtime']+pd.Timedelta(days=post_duration) >= stays['dod']))
+    if 'dod' in stays.columns:
+        death_by_dod = (stays['dod'].notnull() & 
+                    (stays['admittime'] <= stays['dod']) & 
+                    (stays['dischtime']+pd.Timedelta(days=post_duration) >= stays['dod']))
     
     # Method 2: Check death using hospital-recorded death time
     # Some deaths may be recorded in hospital system but not in DOD
@@ -628,7 +690,10 @@ def add_inhospital_mortality_to_icustays(stays, post_duration):
                          (stays['dischtime']+pd.Timedelta(days=post_duration) >= stays['deathtime']))
     
     # Combine both methods - patient died if either condition is true
-    in_hospital_mortality = death_by_dod | death_by_deathtime
+    if 'dod' in stays.columns:
+        in_hospital_mortality = death_by_dod | death_by_deathtime
+    else:
+        in_hospital_mortality = death_by_deathtime
     
     # Convert boolean results to integer (1 for death, 0 for survival)
     # This format is preferred for machine learning and statistical analysis
@@ -703,14 +768,14 @@ def filter_hosp_stay_duration(stays, min_duration_hrs, max_duration_days):
     Uses hospital-recorded admit time and disch time to filter stays.
 
     Args:
-        stays (DataFrame): ICU stays data containing:
+        stays (DataFrame): Stays data containing:
             - admittime: Hospital admission datetime
             - dischtime: Hospital discharge datetime  
         min_duration_hrs (int): Min stay duration in hours
         max_duration_days (int): Max. stay duration in days
 
     Returns:
-        DataFrame: ICU stays with filtered stays.
+        DataFrame: Filtered stays.
 
     Raises:
         KeyError: If required time columns are missing.
@@ -737,12 +802,13 @@ def filter_hosp_stay_duration(stays, min_duration_hrs, max_duration_days):
         (duration_hours > min_duration_hrs)]
 
     # Data quality checks and logging
-    print(f"INFO: Successfully filtered hospital admissions based on ICU duration")
+    print(f"INFO: Successfully filtered hospital admissions based on duration")
     
     # Log some basic statistics
-    print(f"  - Number of duration-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
-    print(f"  - Number of duration-filtered ICU hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
-    print(f"  - Number of duration-filtered ICU patients: {filtered_stays.subject_id.unique().shape[0]}")
+    if 'stay_id' in filtered_stays:
+        print(f"  - Number of duration-filtered ICU stays: {filtered_stays.stay_id.unique().shape[0]}")
+    print(f"  - Number of duration-filtered corresponding hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Number of duration-filtered corresponding patients: {filtered_stays.subject_id.unique().shape[0]}")
     
     return filtered_stays
 
@@ -835,7 +901,70 @@ def filter_diagnoses_on_stays(diagnoses, stays):
     return filtered_diagnoses
 
 
-def pneumonia_handler(stays, diagnoses):
+def pneumonia_handler_using_admits_with_EWS(stays):
+    """
+    Stays filtering function: Filters stays to include only respiratory and adds resipratory deterioration to the df.
+
+    Args:
+        stays (DataFrame): Patient stays data containing subject_id and hadm_id columns.
+
+    Returns:
+        DataFrame: Filtered stays containing only diagnoses from patients with respiratory conditions, plus deterioration label.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+
+    def contains_target_icd(icd_string):
+        """Inner function accessing outer patterns"""
+        if pd.isna(icd_string):
+            return False
+        
+        codes = str(icd_string).replace('||', ',').split(',')
+        
+        for code in codes:
+            code_clean = code.strip()
+            if not code_clean:
+                continue
+            
+            # Remove dots from input code
+            code_no_dot = code_clean.replace('.', '')
+            
+            # Check ICD-10
+            if icd10_patterns and any(code_no_dot.startswith(p) for p in icd10_patterns):
+                return True
+            
+            # Check ICD-9
+            if icd9_patterns and code_no_dot in icd9_patterns:
+                return True
+        
+        return False
+
+    # Filter for respiratory diagnoses
+    stays['icd_code'] = stays['icd_code'].str.strip().str.upper()
+    respiratory_mask = stays['icd_code'].apply(contains_target_icd)
+    filtered_stays = stays[respiratory_mask].copy()
+
+    # Compute respiratory deterioration based on three conditions
+    cond1 = (filtered_stays['deathtime'].notna()) & ((filtered_stays['deathtime']-pd.Timedelta(days=1)) <= filtered_stays['admittime']) # Death within 24 hours
+    cond2 = (filtered_stays['init_ews'].astype(int)<=6) & (filtered_stays.mortality_inhospital) # Non critical initial state but eventual death
+    cond3 = (filtered_stays['icd_code'].str.strip().str.upper().str.replace('.', '').str.contains('I46', na=False)) # Cardiac arrest instance
+
+    # Deterioration label assigned
+    deterioration_mask = (cond1) | (cond2) | (cond3) # Deterioration boolean mask
+    filtered_stays['deterioration'] = 0
+    filtered_stays.loc[deterioration_mask, 'deterioration'] = 1
+
+    # Data quality checks and logging
+    print(f"INFO: Successfully filtered hospital admissions based on particular diagnoses")
+    
+    # Log some basic statistics
+    print(f"  - Number of diagnosis-filtered stays' hospital admissions: {filtered_stays.hadm_id.unique().shape[0]}")
+    print(f"  - Number of diagnosis-filtered stay patients: {filtered_stays.subject_id.unique().shape[0]}")
+    
+    return filtered_stays
+
+def pneumonia_handler_using_stays_and_diagnoses(stays, diagnoses):
     """
     Stays filtering function: Filters stays to include only respiratory and adds resipratory deterioration to the df.
 
@@ -844,41 +973,12 @@ def pneumonia_handler(stays, diagnoses):
         diagnoses (DataFrame): Patient diagnoses data containing subject_id and hadm_id columns.
 
     Returns:
-        DataFrame: Filtered stays containing only diagnoses from patients with respiratory conditions.
+        DataFrame: Filtered stays containing only diagnoses from patients with respiratory conditions, plus deterioration label.
 
     Developer:
         Samer A. Mohamed.
     """
 
-    # ICD-10 codes (MIMIC-IV uses ICD-10)
-    icd10_patterns = ['A01', 'A022', 'A202', 'A212', 'A221', 'A310', 'A370', 'A371', 'A430', 
-    'A481', 'B012', 'B052', 'B371', 'B380', 'B381', 'B382', 'B390', 'B391', 'B392', 'B583', 
-    'B59', 'B778', 'J12', 'J13', 'J14', 'J15', 'J16', 'J17', 'J18', 'J851', 'J852', 'B59']
-    
-    # ICD-9 codes (for older data or cross-referencing)
-    icd9_patterns = ['20', '329', '322', '324', '320', '321', '323', '204', '205', '203', 
-    '212', '221', '48284', '1144', '1145', '1363', '4803', '4809', '4822', '48283', '4830', 
-    '48289', '48240', '48241', '48242', '48240', '4820', '48232', '4821', '48241', '48242', 
-    '48282', '1363']
-
-    # All codes for critical initial diagnoses
-    critical_diagnoses_icd10 = ['A01', 'A202', 'A212', 'A221', 'A430', 'A481', 'J851',
-    'J852', 'J13', 'J14', 'J15']
-    critical_diagnoses_icd9 = ['48284', '48283', '48232', '204', '205',
-    '203', '320', '322', '324']
-
-    # All codes for cardiac arrest
-    cardiac_arrest_diagnoses = ['4275', 'I468', 'I469', 'I46', 'I462']
-
-    # Critical admission types
-    critical_admissions = ['EMERGENCY', 'URGENT', 'EW EMER.', 'DIRECT EMER.', 'EW EMER', 
-    'DIRECT EMER']
-
-    # Non critical admission types
-    non_critical_admissions = ['ELECTIVE', 'OBSERVATION ADMIT', 'SURGICAL SAME DAY ADMISSION',
-    'DIRECT OBSERVATION', 'EU OBSERVATION', 'AMBULATORY OBSERVATION', 'EU OBSERVATION 2', 
-    'AMBULATORY SURGERY']
-    
     # Filter for respiratory diagnoses
     diagnoses['icd_code'] = diagnoses['icd_code'].str.strip().str.upper()
     respiratory_mask = (diagnoses['icd_code'].notna() & (
@@ -899,7 +999,9 @@ def pneumonia_handler(stays, diagnoses):
                                         right_on=['subject_id', 'hadm_id'])
 
     # Compute respiratory deterioration based on three conditions
-    cond1 = ((filtered_stays['dischtime']-pd.Timedelta(days=1)) <= filtered_stays['admittime']) # Death within 24 hours
+    cond1 = (filtered_stays['deathtime'].notna()) & ((filtered_stays['deathtime']-pd.Timedelta(days=1)) <= filtered_stays['admittime']) # Death within 24 hours
+    if 'dod' in filtered_stays.columns:
+        cond1 = cond1 | ((filtered_stays['dod'].notna()) & ((filtered_stays['dod']-pd.Timedelta(days=1)) <= filtered_stays['admittime'])) # Special case if DOD column exists
     hosp_admits_with_nc_diagnoses = filtered_stays.loc[(~filtered_stays['icd_code'].isin(critical_diagnoses_icd9)) & (~filtered_stays['icd_code'].str.startswith(tuple(critical_diagnoses_icd10))) & \
         (filtered_stays['seq_num'] == 1), 'hadm_id'] # Hospital admissions with no critical diagnoses
     non_critical_initial_diagnosis = filtered_stays['hadm_id'].isin(hosp_admits_with_nc_diagnoses)
@@ -1091,7 +1193,7 @@ def break_up_diagnoses_by_subject(diagnoses, output_path, subjects=None):
             continue
 
 
-def read_events_table_and_break_up_by_subject(table_path, output_path,
+def read_events_table_and_break_up_by_subject_using_item_id(table_path, output_path,
                                               items_to_keep=None, subjects_to_keep=None):
     """
     Process MIMIC-IV events table and organize data by subject into individual CSV files.
@@ -1110,7 +1212,7 @@ def read_events_table_and_break_up_by_subject(table_path, output_path,
         None: Results are written to disk as CSV files organized by subject
     
     Example:
-        >>> read_events_table_and_break_up_by_subject(
+        >>> read_events_table_and_break_up_by_subject_using_item_id(
         ...     table_path='/data/mimic-iv/chartevents.csv',
         ...     output_path='/output/patient_data',
         ...     items_to_keep=[220045, 220210],

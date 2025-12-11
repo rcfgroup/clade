@@ -33,29 +33,126 @@ from pipeline.util import dataframe_from_csv
 # Global mappings
 g_map = {'F': 1, 'M': 2, 'OTHER': 3, '': 0}                                                             # Gender map
 
-e_map = {'ASIAN': 1,
-         'BLACK': 2,
-         'CARIBBEAN ISLAND': 2,
-         'HISPANIC': 3,
-         'SOUTH AMERICAN': 3,
-         'WHITE': 4,
-         'MIDDLE EASTERN': 4,
-         'PORTUGUESE': 4,
-         'AMERICAN INDIAN': 0,
-         'NATIVE HAWAIIAN': 0,
-         'UNABLE TO OBTAIN': 0,
-         'PATIENT DECLINED TO ANSWER': 0,
-         'UNKNOWN': 0,
-         'OTHER': 0,
-         '': 0}                                                                                         # Ethnicity map
+e_map = {
+        'US>Local_numeric':                                                                             # US system to local US numerical labeling
+        {
+            'ASIAN': 1,
+            'BLACK': 2,
+            'CARIBBEAN ISLAND': 2,
+            'HISPANIC': 3,
+            'SOUTH AMERICAN': 3,
+            'WHITE': 4,
+            'MIDDLE EASTERN': 4,
+            'PORTUGUESE': 4,
+            'AMERICAN INDIAN': 5,
+            'NATIVE HAWAIIAN': 5,
+            'OTHER': 5,
+            'UNABLE TO OBTAIN': 0,
+            'PATIENT DECLINED TO ANSWER': 0,
+            'UNKNOWN': 0,
+            '': 0
+        },
+        'US>Global_numeric':                                                                            # US system to global numerical labeling
+        {
+            'ASIAN': 2,
+            'BLACK': 3,
+            'CARIBBEAN ISLAND': 3,
+            'HISPANIC': 4,
+            'SOUTH AMERICAN': 4,
+            'WHITE': 1,
+            'MIDDLE EASTERN': 1,
+            'PORTUGUESE': 1,
+            'AMERICAN INDIAN': 5,
+            'NATIVE HAWAIIAN': 5,
+            'OTHER': 5,
+            'MULTIPLE RACE': 6,
+            'UNABLE TO OBTAIN': 0,
+            'PATIENT DECLINED TO ANSWER': 0,
+            'UNKNOWN': 0,
+            '': 0
+        },
+        'UK>Local_numeric':                                                                             # UK system to local UK numerical labeling
+        {
+            # W: White
+            'A': 1,      # White - British
+            'B': 2,      # White - Irish
+            'C': 3,      # White - Any other White background
+            
+            # M: Mixed/Multiple ethnic groups
+            'D': 4,      # Mixed - White and Black Caribbean
+            'E': 5,      # Mixed - White and Black African
+            'F': 6,      # Mixed - White and Asian
+            'G': 7,      # Mixed - Any other mixed background
 
-i_map = {'MEDICARE': 1,
-         'MEDICAID': 2,
-         'PRIVATE': 3,
-         'SELF PAY': 4,
-         'NO CHARGE': 5,
-         'OTHER': 0,
-         '': 0}                                                                                         # Insurance map
+            # A: Asian or Asian British  
+            'H': 8,      # Asian or Asian British - Indian
+            'J': 9,      # Asian or Asian British - Pakistani
+            'K': 10,     # Asian or Asian British - Bangladeshi
+            'L': 11,     # Asian or Asian British - Any other Asian background
+            
+            # B: Black or Black British
+            'M': 12,     # Black or Black British - Caribbean
+            'N': 13,     # Black or Black British - African
+            'P': 14,     # Black or Black British - Any other Black background
+            
+            # C: Far East or Chinese
+            'R': 15,     # Other Ethnic Groups - Chinese
+
+            # O: Other ethnic groups
+            'S': 16,     # Other Ethnic Groups - Any other ethnic group
+            
+            # Unknown/Not stated
+            'Z': 0       # Not stated (patient declined)
+        },
+        'UK>Global_numeric':                                                                            # UK system to global numerical labeling
+        {
+            # W: White
+            'A': 1,      # White - British
+            'B': 1,      # White - Irish
+            'C': 1,      # White - Any other White background
+            
+            # M: Mixed/Multiple ethnic groups
+            'D': 6,      # Mixed - White and Black Caribbean
+            'E': 6,      # Mixed - White and Black African
+            'F': 6,      # Mixed - White and Asian
+            'G': 6,      # Mixed - Any other mixed background
+
+            # A: Asian or Asian British  
+            'H': 2,      # Asian or Asian British - Indian
+            'J': 2,      # Asian or Asian British - Pakistani
+            'K': 2,      # Asian or Asian British - Bangladeshi
+            'L': 2,      # Asian or Asian British - Any other Asian background
+            
+            # B: Black or Black British
+            'M': 3,      # Black or Black British - Caribbean
+            'N': 3,      # Black or Black British - African
+            'P': 3,      # Black or Black British - Any other Black background
+            
+            # C: Far East or Chinese
+            'R': 2,      # Other Ethnic Groups - Chinese
+
+            # O: Other ethnic groups
+            'S': 5,      # Other Ethnic Groups - Any other ethnic group
+
+            # U: Other US-based races
+            'US': 4,     # Hispanics/Latinos
+            
+            # Unknown/Not stated
+            'Z': 0       # Not stated (patient declined)
+        }
+        }                                                                                               # Ethnicity map
+
+i_map = {'US':
+        {
+        'MEDICARE': 1,      # Care for elders and people with disabilities
+        'MEDICAID': 2,      # Aid healthcare for people with limited income
+        'PRIVATE': 3,       # Healthcare secured through employers or the private sector
+        'SELF PAY': 4,      # People paying for their own treatment
+        'NO CHARGE': 5,     # Free service at no charge
+        'OTHER': 0,         # Other unkown payment option
+        '': 0               # Other unkown payment option
+        }
+        }                                                                                               # Insurance map
 
 l_map = {'ENGLISH': 1,
          '?': 0,
@@ -68,31 +165,6 @@ m_map = {'SINGLE': 1,
          'DIVORCED': 4,
          'OTHER': 0,
          '': 0}                                                                                         # Marital status map
-
-diagnosis_labels = ['I169', 'I509', 'I2510', 'I4891', 'E119', 'N179', 'E785', 'J9690',
-'K219', 'N390', 'E7801', 'D649', 'E039', 'J189', 'E872', 'D62', 'J449', 'Z7901', 'R6520',
-'F329', 'A419', 'N189', 'J690', 'I129', 'F17200', 'I252', 'Z951', 'E871', 'I214', 'D696',
-'I348', 'Z87891', 'Z9861', 'Z794', 'I359', 'I120', 'R6521', 'J918', 'R001', 'G4733', 'J45998',
-'I9789', 'E875', 'E870', 'M109', 'I2789', 'J9819', 'I9581', 'I959', 'M810', 'N170', 'R569', 'N186',
-'I472', 'I428', 'I200', 'Z86718', 'F419', 'E1342', 'N400', 'E669', 'I2510', 'E876', 'I739', 'E860',
-'Z950', 'E861', 'N99821', 'I619', 'D631', 'F05', 'R7881', 'Y848', 'K922', 'R0902', 'Z66', 'Z853',
-'I5032', 'Y838', 'A0472', 'K7469', 'A419', 'B182', 'I5033', 'I469', 'J441', 'Z8546', 'F068',
-'L89159', 'D509', 'K7030', 'E6601', 'I4892', 'N99841', 'I209', 'F341', 'E46', 'I5022', 'E1140',
-'Z8673', 'I5023', 'D638', 'Y832', 'F1010', 'R197', 'R570', 'W19XXXA', 'R339', 'G40909', 'D500',
-'T814XXA', 'Z515', 'Y92199', 'R791', 'K766', 'G936', 'K567', 'E1129', 'K762', 'M1990', 'D689',
-'E873', 'K8592', 'Z7952', 'T827XXA', 'D72829', 'E11319', 'K5730', '4019', '4280', '41401',
-'42731', '25000', '5849', '2724', '51881', '53081', '5990', '2720', '2859', '2449', '486',
-'2762', '2851', '496', 'V5861', '99592', '311', '0389', '5859', '5070', '40390', '3051',
-'412', 'V4581', '2761', '41071', '2875', '4240', 'V1582', 'V4582', 'V5867', '4241', '40391',
-'78552', '5119', '42789', '32723', '49390', '9971', '2767', '2760', '2749', '4168', '5180',
-'45829', '4589', '73300', '5845', '78039', '5856', '4271', '4254', '4111', 'V1251', '30000',
-'3572', '60000', '27800', '41400', '2768', '4439', '27651', 'V4501', '27652', '99811', '431',
-'28521', '2930', '7907', 'E8798', '5789', '79902', 'V4986', 'V103', '42832', 'E8788', '00845',
-'5715', '99591', '07054', '42833', '4275', '49121', 'V1046', '2948', '70703', '2809', '5712',
-'27801', '42732', '99812', '4139', '3004', '2639', '42822', '25060', 'V1254', '42823', '28529',
-'E8782', '30500', '78791', '78551', 'E8889', '78820', '34590', '2800', '99859', 'V667', 'E8497',
-'79092', '5723', '3485', '5601', '25040', '570', '71590', '2869', '2763', '5770', 'V5865', '99662',
-'28860', '36201', '56210']                                                                                    # Diagnosis labels
 
 
 def transform_gender(gender_series):
@@ -128,16 +200,17 @@ def transform_gender(gender_series):
     
     # Map values with fallback to OTHER
     return {'Gender': gender_series.fillna('').apply(
-        lambda s: g_map[s] if s in g_map else g_map['OTHER']
+        lambda s: g_map[s.upper()] if s.upper() in g_map else g_map['OTHER']
     )}
 
 
-def transform_ethnicity(ethnicity_series):
+def transform_ethnicity(ethnicity_series, classif_sys):
     """
     Transforms ethnicity string values to standardized integer labels using a global mapping.
     
     Args:
         ethnicity_series (pandas.Series): Series containing ethnicity values as strings
+        classif_sys (str): Ethnicity classification system
         
     Returns:
         dict: Dictionary with key 'Ethnicity' containing Series of integer labels
@@ -145,6 +218,7 @@ def transform_ethnicity(ethnicity_series):
     Raises:
         NameError: If global `e_map` is not defined
         ValueError: If `e_map` is invalid or missing 'OTHER' key
+        ValueError: If demographic categorization key is incorrect
 
     Reviewer:
         Samer A. Mohamed
@@ -156,8 +230,11 @@ def transform_ethnicity(ethnicity_series):
     if 'e_map' not in globals():
         raise NameError("transform_ethnicity(): Global ethnicity mapping 'e_map' is not defined")
     
-    if not isinstance(e_map, dict) or 'OTHER' not in e_map:
-        raise ValueError("transform_ethnicity(): Global 'e_map' must be a dictionary containing 'OTHER' key")
+    if not isinstance(e_map, dict):
+        raise ValueError("transform_ethnicity(): Global 'e_map' must be a dictionary")
+
+    if classif_sys not in e_map:
+        raise ValueError(f"transform_ethnicity(): Chosen demographic system doesn't contain {classif_sys} key, , choose from {e_map.keys()}")
     
     # Validate input
     if not isinstance(ethnicity_series, pd.Series):
@@ -165,22 +242,23 @@ def transform_ethnicity(ethnicity_series):
     
     # Aggregate ethnicity categories
     def aggregate_ethnicity(ethnicity_str):
-        return ethnicity_str.replace(' OR ', '/').split(' - ')[0].split('/')[0]
+        return ethnicity_str.replace(' OR ', '/').split(' - ')[0].split('/')[0].upper()
     
     ethnicity_series = ethnicity_series.apply(aggregate_ethnicity)
     
     # Map values with fallback to OTHER
     return {'Ethnicity': ethnicity_series.fillna('').apply(
-        lambda s: e_map[s] if s in e_map else e_map['OTHER']
+        lambda s: e_map[classif_sys][s] if s in e_map[classif_sys] else 0
     )}
 
 
-def transform_insurance(insurance_series):
+def transform_insurance(insurance_series, classif_country):
     """
     Transforms insurance string values to standardized integer labels using a global mapping.
     
     Args:
         insurance_series (pandas.Series): Series containing insurance values as strings
+        classif_country (str): Classification country
         
     Returns:
         dict: Dictionary with key 'Insurance' containing Series of integer labels
@@ -188,6 +266,7 @@ def transform_insurance(insurance_series):
     Raises:
         NameError: If global `i_map` is not defined
         ValueError: If `i_map` is invalid or missing 'OTHER' key
+        ValueError: If demographic categorization key is incorrect
 
     Developer:
         Samer A. Mohamed
@@ -199,8 +278,11 @@ def transform_insurance(insurance_series):
     if 'i_map' not in globals():
         raise NameError("transform_insurance(): Global insurance mapping 'i_map' is not defined")
     
-    if not isinstance(i_map, dict) or 'OTHER' not in i_map:
+    if not isinstance(i_map, dict):
         raise ValueError("transform_insurance(): Global 'i_map' must be a dictionary containing 'OTHER' key")
+
+    if classif_country not in i_map:
+        raise ValueError(f"transform_insurance(): Demographic key {classif_country} is incorrect, choose from {i_map.keys()}")
     
     # Validate input
     if not isinstance(insurance_series, pd.Series):
@@ -208,13 +290,13 @@ def transform_insurance(insurance_series):
     
     # Aggregate insurance categories
     def aggregate_insurance(insurance_str):
-        return insurance_str.replace('-', ' ')
+        return insurance_str.replace('-', ' ').upper()
     
     insurance_series = insurance_series.apply(aggregate_insurance)
     
     # Map values with fallback to OTHER
     return {'Insurance': insurance_series.fillna('').apply(
-        lambda s: i_map[s] if s in i_map else i_map['OTHER']
+        lambda s: i_map[classif_country][s] if s in i_map[classif_country] else 0
     )}
 
 def transform_language(language_series):
@@ -250,7 +332,7 @@ def transform_language(language_series):
     
     # Aggregate language categories
     def aggregate_language(language_str):
-        return language_str.replace('?', '')
+        return language_str.replace('?', '').upper()
     
     lanuage_series = language_series.apply(aggregate_language)
     
@@ -293,23 +375,24 @@ def transform_status(status_series):
     
     # Map values with fallback to OTHER
     return {'Status': status_series.fillna('').apply(
-        lambda s: m_map[s] if s in m_map else m_map['OTHER']
+        lambda s: m_map[s.upper()] if s.upper() in m_map else m_map['OTHER']
     )}
 
 
-def assemble_episodic_data(stays):
+def assemble_episodic_data(stays, classif_sys):
     """
-    Assembles episodic data for ICU stays by combining demographic features.
+    Assembles episodic data for stays by combining demographic features and computing hospital 
+        length of stay.
     
     Args:
-        stays (pandas.DataFrame): ICU stays data with columns:
-            stay_id, age, los, mortality, gender, ethnicity/race, etc.
+        stays (pandas.DataFrame): Stays data with columns:
+            hadm_id, age, mortality, deterioration, gender, ethnicity/race, etc.
+        classif_sys (str): Demographic classification system
             
     Returns:
         pandas.DataFrame: Combined feature matrix with:
-            - Index: stay_id
-            - Columns: Ethnicity, Gender, Age, Height, Weight, Length of Stay, Mortality, 
-                       Language, Marital Status, and Insurance
+            - Index: stay_id or hosp_id (depending on which stay the vital signs are derived from)
+            - Columns: Ethnicity, Gender, Age, Height, Weight, Length of Stay, Mortality, etc.
     
     Raises:
         KeyError: If required columns are missing from input DataFrames
@@ -324,7 +407,7 @@ def assemble_episodic_data(stays):
         raise TypeError("assemble_episodic_data(): Stays must be pandas DataFrames")
     
     # Check for required columns in stays
-    required_stays_columns = ['stay_id', 'hadm_id', 'age', 'los', 'mortality', 'deterioration', 'gender', 'race', 'insurance', 'language', 'marital_status', 'prev_admit']
+    required_stays_columns = ['hadm_id', 'age', 'mortality', 'deterioration', 'gender', 'race', 'prev_admit']
     missing_stays = [col for col in required_stays_columns if col not in stays.columns]
     if missing_stays:
         raise KeyError(f"assemble_episodic_data(): Missing required columns in stays: {missing_stays}")
@@ -332,32 +415,49 @@ def assemble_episodic_data(stays):
     # Assemble basic episodic data
     length_of_hospital_stay = (stays.dischtime - stays.admittime).dt.total_seconds() / (24 * 3600.0)
     data = {
-        'Icustay': stays.stay_id, 
         'Hospstay': stays.hadm_id,
         'Previous': stays.prev_admit,
         'Age': stays.age, 
         'Length of Hosp Stay': length_of_hospital_stay,
-        'Length of ICU Stay': stays.los,
         'Mortality': stays.mortality,
         'Deterioration': stays.deterioration
     }
+    if 'stay_id' in stays.columns:
+        data['Icustay'] = stays.stay_id
+    if 'los' in stays.columns:
+        data['Length of ICU Stay'] = stays.los
     
     # Add transformed demographic features
     data.update(transform_gender(stays.gender))
-    data.update(transform_ethnicity(stays.race))
-    data.update(transform_insurance(stays.insurance))
-    data.update(transform_language(stays.language))
-    data.update(transform_status(stays.marital_status))
+    data.update(transform_ethnicity(stays.race, classif_sys))
+    if 'insurance' in stays.columns:
+        if 'US' in classif_sys:
+            data.update(transform_insurance(stays.insurance, 'US'))
+    if 'language' in stays.columns:
+        data.update(transform_language(stays.language))
+    if 'marital_status' in stays.columns:
+        data.update(transform_status(stays.marital_status))
     
     # Initialize missing clinical measurements
     data['Height'] = np.nan
     data['Weight'] = np.nan
     
     # Create DataFrame and set index
-    data = pd.DataFrame(data).set_index('Icustay')
+    if 'Icustay' in data:
+        data = pd.DataFrame(data).set_index('Icustay')
+    else:
+        data = pd.DataFrame(data).set_index('Hospstay')
     
-    # Reorder columns for consistent output
-    data = data[['Hospstay', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 'Length of ICU Stay', 'Mortality', 'Deterioration']]
+    # Define your desired column order
+    desired_order = ['Hospstay', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 
+                    'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 
+                    'Length of ICU Stay', 'Mortality', 'Deterioration']
+
+    # Filter to only include columns that exist in the DataFrame
+    existing_columns = [col for col in desired_order if col in data.columns]
+
+    # Reorder using only existing columns
+    data = data[existing_columns]
     
     # Return
     return data
@@ -499,14 +599,14 @@ def read_variable_ranges(fn, variable_column='LEVEL2'):
     """
     
     # Define required range columns
-    columns = [variable_column, 'OUTLIER LOW', 'VALID LOW', 'IMPUTE', 'VALID HIGH', 'OUTLIER HIGH']
+    columns = [variable_column, 'OUTLIER LOW', 'VALID LOW', 'VALID HIGH', 'OUTLIER HIGH']
     
     # Validate file exists and load data
     if not os.path.exists(fn):
         raise FileNotFoundError(f"read_variable_ranges(): Variable ranges file not found: {fn}")
     
     try:
-        var_ranges = pd.read_csv(fn, index_col=None)
+        var_ranges = pd.read_csv(fn, index_col=None, usecols=columns)
     except Exception as e:
         raise ValueError(f"read_variable_ranges(): Failed to read variable ranges file: {e}")
     
@@ -521,7 +621,6 @@ def read_variable_ranges(fn, variable_column='LEVEL2'):
         variable_column: 'variable',
         'OUTLIER LOW': 'outlier_low',
         'VALID LOW': 'valid_low', 
-        'IMPUTE': 'impute',
         'VALID HIGH': 'valid_high',
         'OUTLIER HIGH': 'outlier_high'
     }

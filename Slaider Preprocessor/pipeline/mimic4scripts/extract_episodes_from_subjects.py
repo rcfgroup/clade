@@ -28,7 +28,7 @@ from pipeline.subject import read_stays, read_diagnoses, read_events, get_events
 from pipeline.subject import convert_events_to_timeseries, get_first_valid_from_timeseries
 from pipeline.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events, remove_outliers_for_variable, read_variable_ranges
 from pipeline.preprocessing import assemble_episodic_data
-from pipeline.util import ClinicalDataNormalizer
+from pipeline.util import ClinicalDataStandardizer
 import numpy as np
 
 """
@@ -56,6 +56,9 @@ parser.add_argument('--normalizer_config_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/normalizer_config.json'),
                     help='Json containing discretization and normalization parameters.')
 
+# Determine the categorization system
+parser.add_argument('--category_sys', type=str, default='US>Global_numeric', help='System used to categorize race, language, etc.')
+
 # Parse arguments, ignoring any unrecognized options (useful for integration)
 args, _ = parser.parse_known_args()
 
@@ -72,7 +75,7 @@ var_range = read_variable_ranges(args.reference_range_file)                     
 Creating Episode-Based Files for Patients/Subjects
 """
 # Create a normalizer object
-normalizer = ClinicalDataNormalizer(config_path=args.normalizer_config_file)
+normalizer = ClinicalDataStandardizer(config_path=args.normalizer_config_file)
 
 # Loop over subject directories
 for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting episode-based files'):
@@ -100,7 +103,7 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         continue
 
     # Create a data frame containing the stay characteristic data (age, ethniticity, etc.) for all episodes/stays
-    episodic_data = assemble_episodic_data(stays)
+    episodic_data = assemble_episodic_data(stays, args.category_sys)
 
     # Clean the events 
     events = map_itemids_to_variables(events, var_map)
@@ -117,6 +120,9 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
 
     # Convert events to time series
     timeseries = convert_events_to_timeseries(events, variables=available_variables)
+
+    # Add pulse pressure to features
+    timeseries['Pulse blood pressure'] = timeseries['Systolic blood pressure'] - timeseries['Diastolic blood pressure'] 
 
     """
     Extracting separate episodes 
@@ -136,8 +142,7 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
             # Skip this stay if not events are found for it
             continue
 
-        # Add pulse pressure and Hours to the features
-        episode['Pulse blood pressure'] = episode['Systolic blood pressure'] - episode['Diastolic blood pressure'] 
+        # Add Hours to the features
         episode = add_hours_elapsed_to_events(episode, admittime)
 
         # Sort episodic time series columns then normalize

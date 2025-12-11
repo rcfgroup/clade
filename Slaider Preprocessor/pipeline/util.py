@@ -87,7 +87,7 @@ def temporal_train_test_split(stays, val_size=0.16, test_size=0.2, date_col='adm
     return split_df[['subject_id', 'test_or_not', 'val_or_not']]
     
 
-class ClinicalDataNormalizer:
+class ClinicalDataStandardizer:
     """
     This class implements discretization and normalization of dataset task files into CSVs with well-defined time samples.
 
@@ -133,16 +133,44 @@ class ClinicalDataNormalizer:
         self._empty_cells_sum = 0                                                                               # Number of empty cells (before filling)
         self._bin_measurements_sum = 0                                                                          # Cumulative repeated measurements 
 
+    def get_cont_clinical_vars(self):
+        """
+        Returns a list of the names of continuous clinical variables.
+        
+        Args:
+            N/A.  
+        
+        Returns:
+            y (list): List of the names of continuous clinical variables
+        """
+        y = [key for key, value in self._is_categorical_channel.items() if value is False]
+
+        return y 
+
+    def get_categ_clinical_vars(self):
+        """
+        Returns a list of the names of categorical clinical variables.
+        
+        Args:
+            N/A.  
+        
+        Returns:
+            y (list): List of the names of categorical clinical variables
+        """
+        y = [key for key, value in self._is_categorical_channel.items() if value is True]
+
+        return y
+
     def transform(self, X, end=None):
         """
-        Convert irregular time-series medical data into regular time bins.
+        Convert irregular time-series medical data into regular time bins with normalized values.
         
         Args:
             X (pd.df): Dataframe containing time-series data [[time, val1, val2, ...], ...]
             end (float): Optional end time for binning, defaults to max observed time
         
         Returns:
-            X_encoded (pd.df): Discretized output dataframe
+            X_encoded (pd.df): Standardized output dataframe
         """
 
         # First header must be "Hours" (timestamps)
@@ -181,6 +209,12 @@ class ClinicalDataNormalizer:
         if end is not None:
             X = X[X['Hours'] <= end-first_time]
 
+        # Fill missing hours with nans
+        start_hour = X['Hours'].iloc[0]
+        end_hour = X['Hours'].iloc[-1]
+        complete_hours = np.arange(start_hour, end_hour + 1e-9, self._timestep)
+        X = X.set_index('Hours').reindex(complete_hours).reset_index()
+
         # Empty bins statistic
         self._empty_cells_sum += X.isna().sum().sum()                                                           # Increment the number of empty cells
         self._total_cells_sum += X.size                                                                         # Increment the total number of cells
@@ -212,6 +246,14 @@ class ClinicalDataNormalizer:
         
         # Create base DataFrame
         if categorical_headers:
+            for header in categorical_headers:
+                # Convert your column to Categorical with ALL possible values
+                X[header] = pd.Categorical(
+                    X[header], 
+                    categories=range(0, len(self._possible_values[header]))                                     # All index values 0 through MAX
+                )
+
+            # Now get_dummies will create all one-hot-encoding columns
             X_encoded = pd.get_dummies(X, columns=categorical_headers, dtype=int)
         else:
             X_encoded = X.copy()  

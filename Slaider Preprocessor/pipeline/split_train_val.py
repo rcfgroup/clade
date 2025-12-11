@@ -43,7 +43,11 @@ def main():
 
     # Load predefined validation patient IDs from CSV file
     val_patients = set()
-    with open(os.path.abspath(os.path.join(os.path.dirname(__file__), '../resources/valset_iv.csv')), 'r') as valset_file:
+    if 'capai' in args.dataset_dir.lower():
+        file_name = "valset_iv_capai.csv"
+    elif 'mimic4'in args.dataset_dir.lower():
+        file_name = "valset_iv_mimic4.csv"
+    with open(os.path.abspath(os.path.join(os.path.dirname(__file__), "resources/" + file_name)), 'r') as valset_file:
         for line in valset_file:
             x, y = line.split(',')
             if int(y) == 1:

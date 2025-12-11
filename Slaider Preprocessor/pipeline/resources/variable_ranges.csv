@@ -19,13 +19,14 @@ Cholesterol,,0,32,160,600,660
 Creatinine,,0,0.1,1,60,66
 Diastolic blood pressure,,0,0,59,375,375
 Eosinophils,,,,,,
+ews,,0,0,,20,20
 Fraction inspired oxygen,,0.2,0.21,0.21,1,1.1
 Glascow coma scale eye opening,,1,1,4,4,4
 Glascow coma scale motor response,,1,1,6,6,6
 Glascow coma scale total,,3,3,11,15,15
 Glascow coma scale verbal response,,1,1,4,5,5
 Glucose,,0,33,128,2000,2200
-Heart rate,,0,0,86,350,390
+Heart Rate,,0,0,86,350,390
 Height,,0,0,170,240,275
 Hematocrit,,0,0,30.2,75,100
 Hemoglobin,,0,0,10.2,25,30

@@ -17,7 +17,8 @@
     "Systolic blood pressure",
     "Temperature",
     "Weight",
-    "pH"
+    "pH",
+    "ews"
   ],
   "is_categorical_channel": {
     "Capillary refill rate": true,
@@ -37,7 +38,8 @@
     "Systolic blood pressure": false,
     "Temperature": false,
     "Weight": false,
-    "pH": false
+    "pH": false,
+    "ews": true
   },
   "possible_values": {
     "Capillary refill rate": [
@@ -135,6 +137,29 @@
     ],
     "pH": [
 
+    ],
+    "ews": [
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "20"
     ]
   },
   "normal_values": {
@@ -155,7 +180,8 @@
     "Systolic blood pressure": "120.0",
     "Temperature": "37.0",
     "Weight": "75.0",
-    "pH": "7.4"
+    "pH": "7.4",
+    "ews": "0"
   },
   "normalization_params": {
     "Capillary refill rate": [],
@@ -175,6 +201,7 @@
     "Systolic blood pressure": {"mean": 120.0, "std": 25.0},
     "Temperature": {"mean": 37.0, "std": 0.8},
     "Weight": {"mean": 75.0, "std": 15},
-    "pH": {"mean": 7.40, "std": 0.08}
+    "pH": {"mean": 7.40, "std": 0.08},
+    "ews": []
   }
 }
