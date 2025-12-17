@@ -37,7 +37,7 @@ parser.add_argument('--med_config_file', type=str,
 # Determine if you wish to save cohort normalization parameters
 parser.add_argument('--make_cohort_config_file', type=str,
                     default='n',
-                    help='Determine if you wish to use and save cohort normalization parameters: y or n?')
+                    help='Determine if you wish to save cohort normalization parameters: y or n?')
 # Supply the path to the file which determines the bounds on different variable values
 parser.add_argument('--reference_range_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/variable_ranges.csv'),
@@ -95,18 +95,43 @@ Read events, add initial EWS to admits and filter out respiratory conditions
 """
 
 # Read events
-events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv')
+events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv', 
+    usecols=['admission_id', 'patient_id', 'timestamp', 'rr', 'bp', 'ews', 'heart_rate', 'temperature'])
+events_SIO2 = pd.read_csv(f'{args.capai_path}/20220221_oxygen.csv', 
+    usecols=['admission_id', 'patient_id', 'timestamp', 'o2_sats'])                                                         # Oxygen saturation file is separate
 events[['Systolic blood pressure', 'Diastolic blood pressure']] = \
     events['bp'].str.split('/', expand=True)                                                                                # Separate blood pressure into systolic and diastolic
-events = events.drop(columns=['time_since_arrival_in_hosp_mins', 'time_since_prev_obs_in_mins', 'bp'])                      # Drop useless columns
+events = events.drop('bp', axis=1)                                                                                          # Drop the original blood pressure record (not needed)
+
+# Remap event names
 mappings = {'admission_id': 'hadm_id',
     'patient_id': 'subject_id',
     'timestamp': 'charttime',
     'rr': 'Respiratory rate',
     'heart_rate': 'Heart Rate',
-    'temperature': 'Temperature'}
+    'temperature': 'Temperature', 
+    'o2_sats': 'Oxygen saturation'}
 events = events.rename(columns=mappings)                                                                                    # Map column names to standard names
+events_SIO2 = events_SIO2.rename(columns=mappings)                                                                          # Map column names to standard names
+
+# Account for the date format discrepancy between the two event files
+print('INFO: please wait till date parsing is complete...')
+events_SIO2['charttime'] = pd.to_datetime(
+    events_SIO2['charttime'], 
+    format='mixed',     # Let pandas infer format for each element
+    dayfirst=True,     # Assume day/month/year for ambiguous dates
+)
+events_SIO2['charttime'] = (
+    events_SIO2['charttime'].dt.year.astype(str) + '-' +
+    events_SIO2['charttime'].dt.month.astype(str).str.zfill(2) + '-' +
+    events_SIO2['charttime'].dt.day.astype(str).str.zfill(2) + ' ' +
+    events_SIO2['charttime'].dt.hour.astype(str).str.zfill(2) + ':' +
+    events_SIO2['charttime'].dt.minute.astype(str).str.zfill(2) + ':01'                                                     # Explicit :01 seconds, since seconds are not included in the file
+)
+
+# Sort event sequences
 events = events.sort_values(['hadm_id', 'charttime'])                                                                       # Sort by admission_id and timestamp first
+events_SIO2 = events_SIO2.sort_values(['hadm_id', 'charttime'])                                                             # Sort by admission_id and timestamp first
 
 # Extract initial EWS and add it to admissions
 init_ews_df = (events[events['ews'].notna()]
@@ -122,6 +147,7 @@ admits = pneumonia_handler_using_admits_with_EWS(admits)
 # Filter the events based on the filtered admissions
 resp_hosp_admit_ids = admits['hadm_id'].unique()                                                                            # Respiratory admission IDs
 events = events[events['hadm_id'].isin(resp_hosp_admit_ids)]                                                                # Associated respiratory events
+events_SIO2 = events_SIO2[events_SIO2['hadm_id'].isin(resp_hosp_admit_ids)]                                                 # Associated respiratory events
 
 # Apply bounds on variables from events
 with open(args.med_config_file) as f:
@@ -136,11 +162,22 @@ for col in med_variables:
     events.loc[events[col] > outlier_high, col] = np.nan                                                                    # Values outside outlier range → NaN (extreme outliers)
     valid_low = var_range.loc[col, 'valid_low']
     valid_high = var_range.loc[col, 'valid_high']
-    events.loc[events[col] < valid_low] = valid_low
-    events.loc[events[col] > valid_high] = valid_high                                                                       # Values outside valid range → capped at valid boundaries (implausible but kept)
+    events.loc[events[col] < valid_low, col] = valid_low
+    events.loc[events[col] > valid_high, col] = valid_high                                                                  # Values outside valid range → capped at valid boundaries (implausible but kept)
+
+events_SIO2['Oxygen saturation'] = pd.to_numeric(events_SIO2['Oxygen saturation'], errors='coerce')                         # Convert O2 saturation to numeric, non-numeric become NaN
+outlier_low = var_range.loc['Oxygen saturation', 'outlier_low']
+outlier_high = var_range.loc['Oxygen saturation', 'outlier_high']
+events_SIO2.loc[events_SIO2['Oxygen saturation'] < outlier_low, 'Oxygen saturation'] = np.nan
+events_SIO2.loc[events_SIO2['Oxygen saturation'] > outlier_high, 'Oxygen saturation'] = np.nan                              # Values outside outlier range → NaN (extreme outliers)
+valid_low = var_range.loc['Oxygen saturation', 'valid_low']
+valid_high = var_range.loc['Oxygen saturation', 'valid_high']
+events_SIO2.loc[events_SIO2['Oxygen saturation'] < valid_low, 'Oxygen saturation'] = valid_low
+events_SIO2.loc[events_SIO2['Oxygen saturation'] > valid_high, 'Oxygen saturation'] = valid_high                            # Values outside valid range → capped at valid boundaries (implausible but kept)
 
 # Convert events to time series by dropping duplicates
 events = events.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                               # Handle measurement duplicates by keeping most recent value
+events_SIO2 = events_SIO2.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                     # Handle measurement duplicates by keeping most recent value
 
 # Add pusle pressure to features
 med_variables = med_variables + ['Pulse blood pressure']
@@ -149,12 +186,16 @@ events['Pulse blood pressure'] = events['Systolic blood pressure'] - events['Dia
 # Extract cohort-specific normalization parameters for continuous medical variables (if specified)
 if args.make_cohort_config_file == 'y':
     # Calculate cohort continuous variables normalization parameters
-    contVars = [var for var in med_variables if not config["is_categorical_channel"][var]]                                   # Extract continuous variable columns
+    contVars = [var for var in med_variables if not config["is_categorical_channel"][var]]                                  # Extract continuous variable columns
     cohort_cont_norm_params = {'mean': events[contVars].mean(),
             'std': events[contVars].std()}                                                                                    
     for var in contVars:
         config["normalization_params"][var]["mean"] = cohort_cont_norm_params["mean"][var]
         config["normalization_params"][var]["std"] = cohort_cont_norm_params["std"][var]
+
+    # Add O2 saturation separately
+    config["normalization_params"]['Oxygen saturation']["mean"] = events_SIO2['Oxygen saturation'].mean()
+    config["normalization_params"]['Oxygen saturation']["std"] = events_SIO2['Oxygen saturation'].std()
 
     # Save the new file
     cohort_config_file = os.path.join(os.path.dirname(__file__), '../resources/capai_normalizer_config.json')
@@ -187,7 +228,14 @@ for patient_id in tqdm(unique_subjects,
     events_file_path = os.path.join(subject_dir, 'events.csv')
 
     # Save episode to csv file in the patient's directory
-    events[events['subject_id']==patient_id].to_csv(events_file_path, index=False)
+    merged_sub_events = pd.merge(
+    events[events['subject_id']==patient_id],
+    events_SIO2[events_SIO2['subject_id']==patient_id],
+    on=['hadm_id','subject_id','charttime'],  # The specific column to merge on
+    how='outer'                               # Outer merge: keep all rows from both
+    )
+    merged_sub_events = merged_sub_events.sort_values(['charttime'])                                                        # Sort by timestamp again
+    merged_sub_events.to_csv(events_file_path, index=False)
 
     # Extract stays related to this subject and arrange them
     subject_stays = admits[admits['subject_id'] == patient_id].copy()

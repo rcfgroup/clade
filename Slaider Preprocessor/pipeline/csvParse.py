@@ -63,7 +63,7 @@ def read_patients_table(path):
         pandas.DataFrame: Patients dataframe with columns:
             - subject_id: Patient identifier
             - gender: Patient gender
-            - anchor_age: Patient age at reference time
+            - age: Patient age at reference time
             - dod: Date of death (as datetime)
             
     Raises:
@@ -1027,18 +1027,18 @@ def pneumonia_handler_using_stays_and_diagnoses(stays, diagnoses):
 
 def break_up_stays_by_subject(stays, output_path, subjects=None):
     """
-    Partitions ICU stays data into individual subject directories for distributed processing.
+    Partitions stays data into individual subject directories for distributed processing.
     
     Creates a folder structure where each patient has their own directory containing
-    their ICU stay records sorted chronologically. This is useful for:
+    their stay records sorted chronologically. This is useful for:
     - Patient-level analysis pipelines
     - Distributed computing across patients
     - Data organization and management
 
     Args:
-        stays (DataFrame): ICU stays data containing:
+        stays (DataFrame): Stays data containing:
             - subject_id: Patient identifier
-            - intime: ICU admission datetime (for sorting)
+            - intime: Admission datetime (for sorting)
             - Other stay-related columns
         output_path (str): Root directory where subject folders will be created.
         subjects (array-like): Specific subject IDs to process. If None, processes all subjects.
