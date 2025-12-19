@@ -70,8 +70,8 @@ def temporal_train_test_split(stays, val_size=0.16, test_size=0.2, date_col='adm
     Developer:
         Samer A. Mohamed.
     """
-    # Get unique patients with their first admission date
-    split_df = stays.groupby('subject_id')[date_col].min().reset_index()
+    # Get unique patients with their last admission date
+    split_df = stays.groupby('subject_id')[date_col].max().reset_index()
     
     # Sort by admission date (chronological order)
     split_df = split_df.sort_values(date_col)
@@ -85,6 +85,231 @@ def temporal_train_test_split(stays, val_size=0.16, test_size=0.2, date_col='adm
     split_df.iloc[val_split_idx:test_split_idx, split_df.columns.get_loc('val_or_not')] = 1
     
     return split_df[['subject_id', 'test_or_not', 'val_or_not']]
+
+
+def calculate_mews_score(row):
+    """
+    Calculate original MEWS (1997) score without consciousness.
+    
+    Parameters:
+    - row: DataFrame row with columns (case-sensitive):
+        'Heart Rate', 'Oxygen saturation', 'Respiratory rate', 
+        'Systolic blood pressure', 'Temperature'
+    
+    Returns:
+    - mews_score: Total MEWS score (0-18)
+
+    Developer:
+        Samer A. Mohamed.
+    
+    Based on: Subbe CP, et al. "Validation of a modified Early Warning Score 
+    in medical admissions." QJM 2001;94:521-526.
+    """
+    score = 0
+    
+    # 1. Respiratory Rate (breaths/min)
+    rr = row['Respiratory rate']
+    if pd.notna(rr):
+        if rr <= 8:
+            score += 3
+        elif 9 <= rr <= 14:
+            score += 1
+        elif 15 <= rr <= 20:
+            score += 0
+        elif 21 <= rr <= 29:
+            score += 2
+        elif rr >= 30:
+            score += 3
+    
+    # 2. Oxygen Saturation (%)
+    spo2 = row['Oxygen saturation']
+    if pd.notna(spo2):
+        if spo2 < 85:
+            score += 3
+        elif 85 <= spo2 <= 89:
+            score += 2
+        elif 90 <= spo2 <= 94:
+            score += 1
+        elif spo2 >= 95:
+            score += 0
+    
+    # 3. Temperature (°C)
+    temp = row['Temperature']
+    if pd.notna(temp):
+        if temp < 35.0:
+            score += 3
+        elif 35.0 <= temp <= 35.9:
+            score += 1
+        elif 36.0 <= temp <= 37.9:
+            score += 0
+        elif 38.0 <= temp <= 38.5:
+            score += 1
+        elif temp >= 38.6:
+            score += 2
+    
+    # 4. Systolic Blood Pressure (mmHg)
+    sbp = row['Systolic blood pressure']
+    if pd.notna(sbp):
+        if sbp < 70:
+            score += 3
+        elif 70 <= sbp <= 79:
+            score += 2
+        elif 80 <= sbp <= 99:
+            score += 1
+        elif 100 <= sbp <= 199:
+            score += 0
+        elif sbp >= 200:
+            score += 2
+    
+    # 5. Heart Rate (bpm)
+    hr = row['Heart Rate']
+    if pd.notna(hr):
+        if hr < 40:
+            score += 3
+        elif 40 <= hr <= 50:
+            score += 1
+        elif 51 <= hr <= 100:
+            score += 0
+        elif 101 <= hr <= 110:
+            score += 1
+        elif 111 <= hr <= 129:
+            score += 2
+        elif hr >= 130:
+            score += 3
+    
+    return score
+
+
+def calculate_mews_for_dataframe(df, add_breakdown=False):
+    """
+    Calculate MEWS scores for entire DataFrame.
+    
+    Parameters:
+    - df: DataFrame with required vital sign columns
+    - add_breakdown: If True, returns DataFrame with component scores
+    
+    Returns:
+    - If add_breakdown=False: Series of total MEWS scores
+    - If add_breakdown=True: DataFrame with component and total scores
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    # Verify required columns exist
+    required_cols = ['Heart Rate', 'Oxygen saturation', 'Respiratory rate', 
+                     'Systolic blood pressure', 'Temperature']
+    
+    missing_cols = [col for col in required_cols if col not in df.columns]
+    if missing_cols:
+        raise ValueError(f"Missing required columns: {missing_cols}")
+    
+    if not add_breakdown:
+        # Calculate total scores only
+        return df.apply(calculate_mews_score, axis=1)
+    else:
+        # Calculate with breakdown
+        results = pd.DataFrame(index=df.index)
+        
+        # Calculate component scores
+        def get_component_scores(row):
+            scores = {}
+            
+            # Respiratory Rate
+            rr = row['Respiratory rate']
+            if pd.isna(rr):
+                scores['RR_score'] = 0
+            elif rr <= 8:
+                scores['RR_score'] = 3
+            elif 9 <= rr <= 14:
+                scores['RR_score'] = 1
+            elif 15 <= rr <= 20:
+                scores['RR_score'] = 0
+            elif 21 <= rr <= 29:
+                scores['RR_score'] = 2
+            else:
+                scores['RR_score'] = 3
+            
+            # Oxygen Saturation
+            spo2 = row['Oxygen saturation']
+            if pd.isna(spo2):
+                scores['SpO2_score'] = 0
+            elif spo2 < 85:
+                scores['SpO2_score'] = 3
+            elif 85 <= spo2 <= 89:
+                scores['SpO2_score'] = 2
+            elif 90 <= spo2 <= 94:
+                scores['SpO2_score'] = 1
+            else:
+                scores['SpO2_score'] = 0
+            
+            # Temperature
+            temp = row['Temperature']
+            if pd.isna(temp):
+                scores['Temp_score'] = 0
+            elif temp < 35.0:
+                scores['Temp_score'] = 3
+            elif 35.0 <= temp <= 35.9:
+                scores['Temp_score'] = 1
+            elif 36.0 <= temp <= 37.9:
+                scores['Temp_score'] = 0
+            elif 38.0 <= temp <= 38.5:
+                scores['Temp_score'] = 1
+            else:
+                scores['Temp_score'] = 2
+            
+            # Systolic BP
+            sbp = row['Systolic blood pressure']
+            if pd.isna(sbp):
+                scores['SBP_score'] = 0
+            elif sbp < 70:
+                scores['SBP_score'] = 3
+            elif 70 <= sbp <= 79:
+                scores['SBP_score'] = 2
+            elif 80 <= sbp <= 99:
+                scores['SBP_score'] = 1
+            elif 100 <= sbp <= 199:
+                scores['SBP_score'] = 0
+            else:
+                scores['SBP_score'] = 2
+            
+            # Heart Rate
+            hr = row['Heart Rate']
+            if pd.isna(hr):
+                scores['HR_score'] = 0
+            elif hr < 40:
+                scores['HR_score'] = 3
+            elif 40 <= hr <= 50:
+                scores['HR_score'] = 1
+            elif 51 <= hr <= 100:
+                scores['HR_score'] = 0
+            elif 101 <= hr <= 110:
+                scores['HR_score'] = 1
+            elif 111 <= hr <= 129:
+                scores['HR_score'] = 2
+            else:
+                scores['HR_score'] = 3
+            
+            # Total score
+            scores['MEWS_total'] = sum(scores.values())
+            
+            # Risk category
+            total = scores['MEWS_total']
+            if total <= 2:
+                scores['Risk_category'] = 'Low'
+            elif 3 <= total <= 4:
+                scores['Risk_category'] = 'Medium'
+            else:  # >= 5
+                scores['Risk_category'] = 'High'
+            
+            return pd.Series(scores)
+        
+        # Apply to each row
+        component_df = df.apply(get_component_scores, axis=1)
+        
+        # Combine with original data
+        result_df = pd.concat([df[required_cols], component_df], axis=1)
+        
+        return result_df
     
 
 class ClinicalDataStandardizer:
@@ -161,16 +386,16 @@ class ClinicalDataStandardizer:
 
         return y
 
-    def transform(self, X, end=None):
+    def discretize(self, X, end=None):
         """
-        Convert irregular time-series medical data into regular time bins with normalized values.
+        Convert irregular time-series medical data into regular time bins.
         
         Args:
             X (pd.df): Dataframe containing time-series data [[time, val1, val2, ...], ...]
             end (float): Optional end time for binning, defaults to max observed time
         
         Returns:
-            X_encoded (pd.df): Standardized output dataframe
+            X (pd.df): Discretized output dataframe
         """
 
         # First header must be "Hours" (timestamps)
@@ -234,6 +459,19 @@ class ClinicalDataStandardizer:
         else:
             raise ValueError("error from transform(): Impute strategy is invalid")
 
+        return X
+
+    def normalize(self, X):
+        """
+        Normalizes data and converts categorical variables into one-hot-encoded form.
+        
+        Args:
+            X (pd.df): Dataframe containing time-series data [[time, val1, val2, ...], ...]
+        
+        Returns:
+            X_encoded (pd.df): Standardized output dataframe
+        """
+
         # One-hot encoding for categorical variables
         categorical_headers = []                                                                                # Identify which headers are categorical
         continuous_headers = []                                                                                 # Identify which headers are continuous
@@ -264,6 +502,7 @@ class ClinicalDataStandardizer:
             X_encoded[header] = (X_encoded[header] - self._normalization_params[header]['mean']) / self._normalization_params[header]['std']
 
         return X_encoded
+
 
     def print_statistics(self):
         """Print discretization quality statistics"""

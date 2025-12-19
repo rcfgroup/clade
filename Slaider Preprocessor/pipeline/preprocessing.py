@@ -166,6 +166,21 @@ m_map = {'SINGLE': 1,
          'OTHER': 0,
          '': 0}                                                                                         # Marital status map
 
+def get_race_codes(demo_sys):
+    """
+    Gets race codes associated with a specific demographic coding system.
+    
+    Args:
+        demo_sys (str): Demographic coding system.
+        
+    Returns:
+        dict: Dictionary with race keys and mappings 
+
+    Reviewer:
+        Samer A. Mohamed
+    """
+
+    return e_map[demo_sys]
 
 def transform_gender(gender_series):
     """
