@@ -88,16 +88,18 @@ df_test_or_not = pd.read_csv(os.path.join(os.path.dirname(__file__), '../resourc
 race_codes = get_race_codes(args.category_sys)
 
 # Create dataset statistics dictionaries
-readmit_num = {'train': 0, 'test': 0}
-sub_num = {'train': 0, 'test': 0}
+readmit_num = {'train': 0, 'test': 0}                                                                                   # Number of readmissions
+sub_num = {'train': 0, 'test': 0}                                                                                       # Number of subjects
 gender_num = {'train': {'male': 0, 'female': 0, 'other': 0},
-'test': {'male': 0, 'female': 0, 'other': 0}}
+'test': {'male': 0, 'female': 0, 'other': 0}}                                                                           # Number of patients in each gender category
 age_num = {'train': {'<65': 0, '65-80': 0, '>80': 0},
-'test': {'<65': 0, '65-80': 0, '>80': 0}}
-mortality_num = {'train': 0, 'test': 0}
-deterioration_num = {'train': 0, 'test': 0}
-race_num = {key: 0 for key in race_codes}
-los_num = {}
+'test': {'<65': 0, '65-80': 0, '>80': 0}}                                                                               # Number of patients in different age groups
+mortality_num = {'train': 0, 'test': 0}                                                                                 # Number of mortalities
+deterioration_num = {'train': 0, 'test': 0}                                                                             # Number of deterioration cases
+race_num = {key: 0 for key in race_codes}                                                                               # Number of patients in each race category 
+los_num = {}                                                                                                            # Number of patients in each length of stay category
+measurement_stats = {'train': {'age': {'sum': 0, 'num_reads': 0}, 'los': {'sum': 0, 'num_reads': 0}},
+'test': {'age': {'sum': 0, 'num_reads': 0}, 'los': {'sum': 0, 'num_reads': 0}}}                                         # This dictionary can be used to get means and variances of different vital signs
 
 # Loop over subject directories
 for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting episode-based files'):
@@ -150,6 +152,9 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         else:
             age_num[subset]['>80']+=1  # Ages
 
+        measurement_stats[subset]['age']['sum']+=float(stays['age'].iloc[-1])
+        measurement_stats[subset]['age']['num_reads']+=1
+
         if stays['mortality'].iloc[-1]:
             mortality_num[subset]+=1  # Mortalities
 
@@ -165,6 +170,10 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         if bucket_key not in los_num[subset]:
             los_num[subset][bucket_key] = 0
         los_num[subset][bucket_key]+=1  # LOS
+
+        measurement_stats[subset]['los']['sum']+=int((stays['dischtime'].iloc[-1] - stays['admittime'].iloc[-1]).total_seconds() / 3600.0)      # Here los is measured in HOURS!!
+        measurement_stats[subset]['los']['num_reads']+=1
+
     except:
         # Raise  warning error if one of the subject's files can't be read properly
         sys.stderr.write('Error reading from disk for subject: {}\n'.format(subject_id))
@@ -191,6 +200,18 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
 
     # Add pulse pressure to features
     timeseries['Pulse blood pressure'] = timeseries['Systolic blood pressure'] - timeseries['Diastolic blood pressure'] 
+
+    # Fill measurement statistics for the subject
+    for vital_sign in available_variables:
+        if vital_sign not in measurement_stats[subset]:
+            # Add new attricutes of not already there and fill with first subject data
+            measurement_stats[subset][vital_sign] = {}
+            measurement_stats[subset][vital_sign]['sum'] = float(timeseries[vital_sign].sum())
+            measurement_stats[subset][vital_sign]['num_reads'] = int(timeseries[vital_sign].count())
+        else:
+            # Increment for new subjects having the same attributes
+            measurement_stats[subset][vital_sign]['sum']+=float(timeseries[vital_sign].sum())
+            measurement_stats[subset][vital_sign]['num_reads']+=int(timeseries[vital_sign].count())
 
     """
     Extracting separate episodes 
@@ -251,5 +272,5 @@ standardizer.print_statistics()
 with open(args.dataset_stats, 'w') as f:
     mimic4_data = {'sub_num': sub_num, 'readmit_num': readmit_num, 'gender_num': gender_num, 
     'age_num': age_num, 'mortality_num': mortality_num, 'deterioration_num': deterioration_num, 
-    'race_num': race_num, 'los_num': los_num}
+    'race_num': race_num, 'los_num': los_num, 'measurement_stats': measurement_stats}
     json.dump(mimic4_data, f)

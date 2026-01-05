@@ -74,6 +74,8 @@ mortality_num = {'train': 0, 'test': 0}
 deterioration_num = {'train': 0, 'test': 0}
 race_num = {key: 0 for key in race_codes}
 los_num = {}
+measurement_stats = {'train': {'age': {'sum': 0, 'num_reads': 0}, 'los': {'sum': 0, 'num_reads': 0}},
+'test': {'age': {'sum': 0, 'num_reads': 0}, 'los': {'sum': 0, 'num_reads': 0}}}                                         # This dictionary can be used to get means and variances of different vital signs
 
 # Loop over subject directories
 for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting episode-based files'):
@@ -126,6 +128,9 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         else:
             age_num[subset]['>80']+=1  # Ages
 
+        measurement_stats[subset]['age']['sum']+=float(stays['age'].iloc[-1])
+        measurement_stats[subset]['age']['num_reads']+=1
+
         if stays['mortality'].iloc[-1]:
             mortality_num[subset]+=1  # Mortalities
 
@@ -141,6 +146,9 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         if bucket_key not in los_num[subset]:
             los_num[subset][bucket_key] = 0
         los_num[subset][bucket_key]+=1  # LOS
+
+        measurement_stats[subset]['los']['sum']+=int((stays['dischtime'].iloc[-1] - stays['admittime'].iloc[-1]).total_seconds() / 3600.0)      # Here los is measured in HOURS!!
+        measurement_stats[subset]['los']['num_reads']+=1
         
     except:
         # Raise  warning error if one of the subject's files can't be read properly
@@ -153,6 +161,19 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
     # If there are no valid events for this subject, skip this instance of the loop to the next subject right away
     if events.shape[0] == 0:
         continue
+
+    # Fill measurement statistics for the subject
+    vital_signs = [col for col in events.columns if 'charttime' not in col.lower() and '_id' not in col.lower()]
+    for vital_sign in vital_signs:
+        if vital_sign not in measurement_stats[subset]:
+            # Add new attricutes of not already there and fill with first subject data
+            measurement_stats[subset][vital_sign] = {}
+            measurement_stats[subset][vital_sign]['sum'] = float(events[vital_sign].sum())
+            measurement_stats[subset][vital_sign]['num_reads'] = int(events[vital_sign].count())
+        else:
+            # Increment for new subjects having the same attributes
+            measurement_stats[subset][vital_sign]['sum']+=float(events[vital_sign].sum())
+            measurement_stats[subset][vital_sign]['num_reads']+=int(events[vital_sign].count())
 
     """
     Extracting separate episodes 
@@ -211,5 +232,5 @@ standardizer.print_statistics()
 with open(args.dataset_stats, 'w') as f:
     capai_data = {'sub_num': sub_num, 'readmit_num': readmit_num, 'gender_num': gender_num, 
     'age_num': age_num, 'mortality_num': mortality_num, 'deterioration_num': deterioration_num, 
-    'race_num': race_num, 'los_num': los_num}
+    'race_num': race_num, 'los_num': los_num,  'measurement_stats': measurement_stats}
     json.dump(capai_data, f)
