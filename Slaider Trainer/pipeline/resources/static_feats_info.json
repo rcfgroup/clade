@@ -1,0 +1,11 @@
+{
+    "is_categorical_feat": {
+    "prev_admit": false,
+    "race": true,
+    "gender": true,
+    "age": false,
+    "insurance": true,
+    "language": true,
+    "status": true
+  }
+}
