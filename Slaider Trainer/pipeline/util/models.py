@@ -3,9 +3,7 @@ Developed on Tue December 23 2025
 
 Description:
 
-This code defines a class for contructing an LSTM that handles electronic health records' sequential/temporal data. 
-
-Furthermore, it defines methods to propagate the input features through the LSTM to yield an output as well as dataset extraction utilities. 
+This code defines classes for model prototypes that handle electronic health records' sequential/temporal data.  
 
 @developer: Samer Ahmed (sama11@leicester.ac.uk)
 @supervisor: Rob Free (rob.free@leicester.ac.uk)
@@ -26,7 +24,7 @@ class LSTM(nn.Module):
     Attributes:
         hidden_dim (int): dimension of hidden units.
         layers_num (int): number of LSTM layers.
-        task (str): the prognostic task (e.g., in-hospital-mortality).
+        task (str): the prognostic task (e.g., los, mortality, deterioration).
         do (float): dropout hyperparameter to reduce overfitting.
         feats_dim (int): the size of the output features from the LSTM backbone (LSTM final hidden state).
         dense_layer (torch.Tensor): the fully-connected layer that processes backbone features into useful outputs.
@@ -34,7 +32,7 @@ class LSTM(nn.Module):
     Reviewer:
         Samer A. Mohamed.
     """
-    def __init__(self, input_dim=26, num_classes=1, hidden_dim=128, batch_first=True, dropout=0.0, layers_num=1, task='in-hospital-mortality'):
+    def __init__(self, input_dim=26, num_classes=1, hidden_dim=128, batch_first=True, dropout=0.0, layers_num=1, task='mortality'):
         """
         Class constructor: initializes class parameters.
     
@@ -153,7 +151,7 @@ class LSTM(nn.Module):
         out = self.dense_layer(feats)
 
         # Add non-linear activation (Sigmoid) for classification, otherwise raw output is used for regression
-        if self.task == 'in-hospital-mortality':
+        if self.task == 'mortality' or self.task == 'deterioration':
             out = torch.sigmoid(out) # Add sigmoid for mortality probability, but use raw output for regression (i.e., length of stay)
         
         return out, feats

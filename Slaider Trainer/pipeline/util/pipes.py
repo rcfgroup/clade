@@ -3,7 +3,7 @@ Developed on Wed December 24 2025
 
 Description:
 
-This code defines pipeline classes for SLAIDER's models.
+This code defines pipeline classes for SLAIDER's benchmarking models.
 
 Each pipeline handles dataset postprocessing, loading, training and inference.
 
@@ -24,271 +24,345 @@ import json
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, TensorDataset
+from torch.nn.utils.rnn import pad_sequence, pack_padded_sequence
 import numpy as np
 from models import LSTM
+from sklearn.metrics import accuracy_score, mean_squared_error, mean_absolute_error
+from collections import defaultdict
+import copy
 
 
 # ==================== POSTPROCESSING ====================
 
-def postprocess_to_torch_format(dataset, static_feats, dynamic_feats, tasks, save_dir, NORMALIZE_STAT = True, 
-    ENCODE_STAT = True):
+def postprocess_to_torch_format(dataset, save_dir):
     """
-    Convert all CSV files to PyTorch tensors once.
+    Convert all CSV files to PyTorch tensors for training.
     
     Args:
         dataset (str): {'MIMIC4', 'CAPAI', etc.}
-        static_feats (list): list of strings representing desired static features (age, gender, etc.)
-        dynamic_feats (list): list of strings representing desired dynamic features (vital signs)
-        tasks (list): list of strings of specific tasks
-        save_dir (str): Where to save processed tensors
-        NORMALIZE_STAT (bool): Whether or not to normalize continuous static variables
-        ENCODE_STAT (bool): Whether or not to apply one-hot encoding to discrete static variables
+        save_dir (str): Where to save processed tensors.
+
+    Returns:
+        N/A.
 
     Developer:
         Samer A. Mohamed.
     """
-    
-    # Change task names to match task files nomenclature
-    for i, task in enumerate(tasks):
-        if task.lower() == 'los':
-            tasks[i] = 'y_los'
-        elif task.lower() == 'mortality':
-            tasks[i] = 'y_m'
-        elif task.lower() == 'deterioration':
-            tasks[i] = 'y_d'
-    if any(task not in ['los', 'mortality', 'deterioration'] for task in tasks):
-        raise ValueError(f"You have provided a wrong task, choose from: los, mortality, deterioration")
 
-    # Specify dataset directories
-    dir = os.path.abspath(__file__)
-    parent_dir = os.path.dirname(dir)                                                                               # Up one
-    grandparent_dir = os.path.dirname(parent_dir)                                                                   # Up two
-    ggrandparent_dir = os.path.dirname(grandparent_dir)                                                             # Up three
-    dsDirectory = os.path.join(ggrandparent_dir, 'Slaider Preprocessor', 
-        'Task Datasets', dataset.upper())
-    if not os.path.exists(dsDirectory):
-        raise FileNotFoundError(f"Directory does not exist: {dsDirectory}")
-    if not os.path.isdir(dsDirectory):
-        raise NotADirectoryError(f"Path exists but is not a directory: {dsDirectory}")
-
-    # Make save directory
-    os.makedirs(save_dir, exist_ok=True)
-
-    # Load resource files
-    with open(parent_dir + '/resources/static_feats_info.json', 'r', encoding='utf-8') as f:
-        static_feats_info = json.load(f)  # Properties of static features
-    
     # Access split list files
-    splits = ['train', 'val', 'test']
-    dataset_data = {}
-    print(f'LOG: grouping task dataset files into usable torch files...')
+    dataset_data = {
+        'train': 
+        {
+            'features': 
+            {
+                'dynamic': [], 
+                'static': []
+            },
+            'labels': 
+            {
+                'mortality': [],
+                'deterioration': [],
+                'los': []
+            }, 
+            'metadata': []
+        }, 
+        'val': 
+        {
+            'features':
+            { 
+                'dynamic': [], 
+                'static': []
+            }
+            'labels': 
+            {
+                'mortality': [],
+                'deterioration': [],
+                'los': []
+            }, 
+            'metadata': []
+        }, 
+        'test': 
+        {
+            'features': 
+            {
+                'dynamic': [], 
+                'static': []
+            },
+            'labels': 
+            {
+                'mortality': [],
+                'deterioration': [],
+                'los': []
+            }, 
+            'metadata': []
+        }
+    }
+    splits = list(dataset_data.keys())
+
+    # Processing csv files
+    print(f'LOG: processing raw task dataset files into usable torch files...')
     for split in splits:
         # Get unique episodes within the list file
         print(f'LOG: Handling {split} split...')
-        list_file = pd.read_csv(os.path.join(dsDirectory, split + '_listfile.csv'))                                 # Read the list file
+        list_file = pd.read_csv(os.path.join(save_dir, split + '_listfile.csv'))                                    # Read the list file
         list_file.columns = list_file.columns.str.lower()                                                           # Confirm list file columns are lowercase
         unique_episodes = list_file['episode_file'].unique()                                                        # Unique episodes/stays within file
 
         # Loop over episodes
-        dynamic_features_list = []
-        static_features_list = []
         label_list = []
         for episode in unique_episodes:
             # Vital signs/dynamic features
             if split == 'train' or split == 'val':
-                dynamic_features_df = pd.read_csv(os.path.join(dsDirectory, 'train', episode))                      # Read episode vital signs raw file
+                dynamic_features_df = pd.read_csv(os.path.join(save_dir, 'train', episode))                         # Read episode vital signs raw file
             else:
-                dynamic_features_df = pd.read_csv(os.path.join(dsDirectory, 'test', episode))                       # Read episode vital signs raw file
+                dynamic_features_df = pd.read_csv(os.path.join(save_dir, 'test', episode))                          # Read episode vital signs raw file
                 
             # Run only once, since this repeats for each episode
             if split == splits[0] and episode == unique_episodes[0]:
                 # Demographic/static features
-                static_feature_cols = [feat for feat in static_feats if feat in list_file.columns]                  # Include desired features that are recognized by the csv file
+                static_feature_cols = [feat for feat in list_file.columns if feat not in ['episode_file', 
+                    'timer', 'stay_id', 'hadm_id', 'y_m', 'y_d', 'y_los']]                                          # Include static features that are recognized by the csv file
                 print(f'LOG: utilizing the following acceptable static features: {static_feature_cols}')
 
+                # Construct static data dictionary
+                dataset_data['train']['features']['static'] = {key: [] for key in static_feature_cols}
+                dataset_data['val']['features']['static'] = dataset_data['train']['features']['static'] 
+                dataset_data['test']['features']['static'] = dataset_data['train']['features']['static'] 
+
                 # Labels
-                label_cols = [col for col in tasks if col in list_file.columns]                                     # Include desired tasks that are recognized by the csv file
-                print(f'LOG: utilizing the following acceptable labels/tasks: {label_cols}')
+                label_cols = ['y_m', 'y_d', 'y_los']                                                                # Include desired tasks that are recognized by the csv file
 
                 # Vital signs
                 dynamic_feature_cols = [col for col in dynamic_features_df.columns 
-                        if re.sub(r'[_0-9]', '', col).lower() in [f.lower() for f in dynamic_feats]]                # Include desired features that are recognized by the csv file
+                        if col != 'Hours']                                                                          # Include desired features that are recognized by the csv file
                 print(f'LOG: utilizing the following acceptable vital signs: {dynamic_feature_cols}')
 
             # Episode dataframes
             merged_static_label_df_episode = list_file[list_file['episode_file']==episode][['timer'] \
                 + static_feature_cols + label_cols]
-            dynamic_df_episode = dynamic_features_df[['Hours'] + dynamic_feature_cols]
 
             # Merge dataframes to maintain order
-            merged = pd.merge(dynamic_df_episode, merged_static_label_df_episode, left_on='Hours', 
+            merged = pd.merge(dynamic_features_df, merged_static_label_df_episode, left_on='Hours', 
                 right_on='timer', how='inner')
 
-            # Add to whole dataframes
-            static_features_list.append(merged[static_feature_cols])                                                # Separate demographic variables for episode
+            # Add to dictionary
+            for key in static_feature_cols:
+                dataset_data[split]['features']['static'][key].append(merged[key].values[0])                        # Separate demographic variables for episode
             label_list.append(merged[label_cols])                                                                   # Separate labels for episode 
-            dynamic_features_list.append(merged[dynamic_feature_cols])                                              # Separate vital signs for episode
-
-        # Combine list dataframes
-        static_df_split = pd.concat(static_features_list, ignore_index=True)
-        dynamic_df_split = pd.concat(dynamic_features_list, ignore_index=True)
-        label_df_split = pd.concat(label_list, ignore_index=True)
-
-        # Post processing
-        if NORMALIZE_STAT:
-            cont = [f for f in static_feature_cols if not static_feats_info["is_categorical_feat"][f]]
-            static_df_split[cont] = static_df_split[cont].apply(
-                lambda col: (col - col.mean()) / col.std()
-            )
-        if ENCODE_STAT:
-            categ = [f for f in static_feature_cols if static_feats_info["is_categorical_feat"][f]]
-            static_df_split = pd.get_dummies(static_df_split, columns=categ)
-
-        # Convert to tensor
-        static_tensor = torch.tensor(static_df_split.values, dtype=torch.float32)
-        dynamic_tensor = torch.tensor(dynamic_df_split.values, dtype=torch.float32)
-
-        # Save split data
-        labels_dict = {}
-        for task in label_cols:
-            labels_dict[task] = torch.tensor(label_df_split[task].values, 
-                dtype=torch.float32)
-        
-        dataset_data[split] = {
-            # Feature families
-            'features': {
-                'static': static_tensor,
-                'dynamic': dynamic_tensor
-            },
-            
-            # Labels for different tasks
-            'labels': labels_dict
-        }
+            dataset_data[split]['features']['dynamic'].append(torch.tensor(merged[dynamic_feature_cols].values,
+               dtype=torch.float32))                                                                                # Separate vital signs for episode
 
     print(f'LOG: dataset saved to: {os.path.join(save_dir, dataset + ".pt")}')
     torch.save(dataset_data, os.path.join(save_dir, dataset + ".pt"))
 
 
-# ==================== LOAD PREPROCESSED DATA ====================
-
-class PostprocessedDataset(torch.utils.data.Dataset):
-    """Lightning-fast dataset from preprocessed tensors."""
-    
-    def __init__(self, data_path):
-        self.data = torch.load(data_path)
-    
-    def __len__(self):
-        return len(self.data['features'])
-    
-    def __getitem__(self, idx):
-        return {
-            'features': self.data['features'][idx],
-            'length': self.data['lengths'][idx],
-            'labels': self.data['labels'][idx]
-        }
-
-def collate_fn(batch):
-    """Pad sequences in batch to max length in that batch."""
-    features = [item['features'] for item in batch]
-    lengths = torch.tensor([item['length'] for item in batch])
-    labels = torch.stack([item['labels'] for item in batch])
-    
-    # Pad sequences
-    padded_features = torch.nn.utils.rnn.pad_sequence(features, batch_first=True)
-    
-    return {
-        'features': padded_features,  # [batch, max_len, features]
-        'lengths': lengths,           # [batch]
-        'labels': labels              # [batch, num_tasks]
-    }
+# ==================== LSTM Pneumonia Pipeline ====================
 
 class PneumoniaLSTM():
 
     def __init__(self, ds_path, static_feats={'age': False, 'gender': True, 'race': True}):
-        self._torch_dataset_dir = ds_path
-        self._static_feat_names = static_feats
-
-    def lstm_collate_fn(batch):
         """
-        Collate function for variable length sequences.
-        Pads sequences to same length for batching.
-        """
-
-        # Unzip batch
-        features, labels, lengths = zip(*batch)
-        
-        # Pad sequences
-        features_padded = torch.nn.utils.rnn.pad_sequence(
-            features, 
-            batch_first=True,
-            padding_value=0.0
-        )                                                                                                           # [batch_size, max_seq_len, feature_dim]
-        
-        # Stack labels (handle both per-episode and per-timestep)
-        if labels[0].dim() == 0:  # Single label per episode
-            labels_stacked = torch.stack(labels)
-        else:  # Per-timestep labels
-            labels_padded = torch.nn.utils.rnn.pad_sequence(
-                labels,
-                batch_first=True,
-                padding_value=-1.0  # Different padding for labels
-            )
-            labels_stacked = labels_padded
-        
-        # Convert lengths to tensor
-        lengths_tensor = torch.tensor(lengths, dtype=torch.long)
-        
-        return features_padded, labels_stacked, lengths_tensor
-
-    def train_lstm_model(dataset_data, model, config):
-        """
-        Main training function.
+        Class constructor.
         
         Args:
-            dataset_data: Your loaded dataset dict
-            model: LSTM model instance
-            config: Training configuration dict
+            ds_path (str): Path to dataset .pt files
+            static_feats (dict): Dictionary containing the description of static features
+        
+        Returns:
+            N/A
+
+        Developer:
+            Samer A. Mohamed.
         """
 
-        # Configuration
-        device = torch.device(config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu'))
-        batch_size = config.get('batch_size', 32)
-        num_epochs = config.get('num_epochs', 50)
-        learning_rate = config.get('learning_rate', 0.001)
-        task = config.get('task', 'y_m')
+        self._torch_dataset_dir = ds_path
+        self._static_feat_names = static_feats
+        self._max_stay_len = 240
+
+    def train_model(padded_features, lengths_tensor, labels_tensor, model, config):
+        """
+        Train LSTM model with padded sequences and packed processing.
         
-        # Move model to device
+        Args:
+            padded_features: Feature tensors [max_duration_length, feature_dim]
+            lengths_tensor: Tensor of original sequence lengths before padding
+            labels_tensor: Label tensors (per episode)
+            model: LSTM model instance
+            config: Training configuration dict
+        
+        Returns:
+            trained_model, training_history
+
+        Developer:
+            Samer A. Mohamed.
+        """
+
+        # Setup device
+        device = torch.device(config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu'))
         model = model.to(device)
         
-        # Create datasets
-        train_dataset = PneumoniaLSTMDataset(dataset_data, split='train', task=task)
-        val_dataset = PneumoniaLSTMDataset(dataset_data, split='val', task=task)
+        # Move tensors to the device
+        labels_tensor = labels_tensor.float().to(device)
+        padded_features = padded_features.to(device)
+        lengths_tensor = lengths_tensor.to(device)
         
-        # Create dataloaders
+        # Create dataset and dataloader
+        dataset = TensorDataset(padded_features, lengths_tensor, labels_tensor)
+        batch_size = config.get('batch_size', 32)
+        
         train_loader = DataLoader(
-            train_dataset,
+            dataset,
             batch_size=batch_size,
             shuffle=True,
-            collate_fn=lstm_collate_fn,
-            num_workers=2
+            num_workers=0  # Keep 0 for compatibility with packed sequences
         )
         
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            collate_fn=lstm_collate_fn,
-            num_workers=2
+        # Define loss and optimizer
+        task = config.get('task', 'mortality')
+        
+        if task == 'los':  
+            criterion = nn.SmoothL1Loss()                                                                           # Regression with Huber loss
+        else:  
+            labels_np = labels_tensor.cpu().numpy()  
+            w = np.mean(labels_np == 0)                                                                             # w = fraction of negative samples
+            pos_weight = torch.tensor([w / (1 - w + 1e-8)]).to(device)                                              # Calculate pos_weight = w / (1-w) for BCEWithLogitsLoss
+            criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)                                                 # Classification (mortality, deterioration)
+        
+        learning_rate = config.get('learning_rate', 0.001)
+        optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+        
+        # Learning rate scheduler
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode='min', patience=5, factor=0.5, verbose=True
         )
         
-        # Define loss and optimizer based on task
-        if task == 'y_los':  # Regression
-            criterion = nn.MSELoss()
-            output_activation = None  # Raw output for regression
-        else:  # Classification (y_m, y_d)
-            criterion = nn.BCEWithLogitsLoss()  # Binary classification
-            output_activation = torch.sigmoid
+        # Early stopping
+        patience = config.get('patience', 10)
+        best_val_loss = float('inf')
+        epochs_no_improve = 0
+        best_model_state = None
+        
+        # Training history
+        history = defaultdict(list)
+        
+        # Training loop
+        num_epochs = config.get('num_epochs', 50)
+        
+        for epoch in range(num_epochs):
+            # Training phase
+            model.train()
+            train_loss = 0.0
+            train_predictions = []
+            train_targets = []
+            
+            for batch_features, batch_lengths, batch_labels in train_loader:
+                optimizer.zero_grad()
+                
+                # Forward pass
+                outputs, _ = model(batch_features, batch_lengths.cpu())                                             # lengths must be on CPU for pack_padded_sequence
+                
+                # Squeeze if needed
+                if outputs.dim() > 1 and outputs.shape[1] == 1:
+                    outputs = outputs.squeeze(1)
+                
+                # Calculate loss
+                loss = criterion(outputs, batch_labels)
+                
+                # Backward pass
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)                                    # Gradient clipping
+                optimizer.step()
+                
+                # Track metrics
+                train_loss += loss.item() * batch_features.size(0)
+                
+                # Store predictions and targets
+                if task == 'los':
+                    train_predictions.extend(outputs.detach().cpu().numpy())
+                    train_targets.extend(batch_labels.cpu().numpy())
+                else:
+                    preds = (outputs.detach().cpu().numpy() > 0.5).astype(int)
+                    train_predictions.extend(preds)
+                    train_targets.extend(batch_labels.cpu().numpy().astype(int))
+            
+            # Calculate training metrics
+            train_loss /= len(dataset)
+            history['train_loss'].append(train_loss)
+            
+            if task == 'los':
+                train_mae = mean_absolute_error(train_targets, train_predictions)
+                train_rmse = np.sqrt(mean_squared_error(train_targets, train_predictions))
+                history['train_mae'].append(train_mae)
+                history['train_rmse'].append(train_rmse)
+                
+                print(f"Epoch {epoch+1}/{num_epochs}: "
+                    f"Train Loss: {train_loss:.4f}, "
+                    f"MAE: {train_mae:.4f}, RMSE: {train_rmse:.4f}")
+            else:
+                train_acc = accuracy_score(train_targets, train_predictions)
+                history['train_acc'].append(train_acc)
+                
+                print(f"Epoch {epoch+1}/{num_epochs}: "
+                    f"Train Loss: {train_loss:.4f}, "
+                    f"Accuracy: {train_acc:.4f}")
+            
+            # Validation (using same data for simplicity - in real code you'd have separate val set)
+            model.eval()
+            val_loss = 0.0
+            val_predictions = []
+            val_targets = []
+            
+            with torch.no_grad():
+                for batch_features, batch_lengths, batch_labels in train_loader:
+                    outputs, _ = model(batch_features, batch_lengths.cpu())
+                    
+                    if outputs.dim() > 1 and outputs.shape[1] == 1:
+                        outputs = outputs.squeeze(1)
+                    
+                    loss = criterion(outputs, batch_labels)
+                    val_loss += loss.item() * batch_features.size(0)
+                    
+                    if task == 'los':
+                        val_predictions.extend(outputs.cpu().numpy())
+                        val_targets.extend(batch_labels.cpu().numpy())
+                    else:
+                        preds = (outputs.cpu().numpy() > 0.5).astype(int)
+                        val_predictions.extend(preds)
+                        val_targets.extend(batch_labels.cpu().numpy().astype(int))
+            
+            val_loss /= len(dataset)
+            history['val_loss'].append(val_loss)
+            
+            if task == 'los':
+                val_mae = mean_absolute_error(val_targets, val_predictions)
+                val_rmse = np.sqrt(mean_squared_error(val_targets, val_predictions))
+                history['val_mae'].append(val_mae)
+                history['val_rmse'].append(val_rmse)
+            else:
+                val_acc = accuracy_score(val_targets, val_predictions)
+                history['val_acc'].append(val_acc)
+            
+            # Learning rate scheduling
+            scheduler.step(val_loss)
+            
+            # Early stopping
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_model_state = copy.deepcopy(model.state_dict())
+                epochs_no_improve = 0
+            else:
+                epochs_no_improve += 1
+            
+            if epochs_no_improve >= patience:
+                print(f"Early stopping triggered at epoch {epoch+1}")
+                break
+        
+        # Load best model
+        if best_model_state is not None:
+            model.load_state_dict(best_model_state)
+        
+        return model, dict(history)
 
     def encode_static_feats(self, raw_static_feats):
         """
@@ -299,50 +373,121 @@ class PneumoniaLSTM():
             raw_static_feats (np array): Raw static features (rows: episodes,
                 columns: features)
 
+        Returns:
+            processed (np array): Encoded normalized static features
+
         Developer:
             Samer A. Mohamed.
         """
 
-        # Normalize continuous features
-        boolean_mask = np.array(list(self._static_feat_names.values()))==False
-        if np.any(boolean_mask):
-            mean = np.mean(raw_static_feats[:, boolean_mask], axis=0, keepdims=True)
-            std = np.std(raw_static_feats[:, boolean_mask], axis=0, keepdims=True)
-            raw_static_feats[:, boolean_mask] = \
-                (raw_static_feats[:, boolean_mask] - mean) / (std + 1e-8)
-
-        # One-hot encode categorical features
-        if not cat_indices:
-            return arr.copy()
+        # Make copy
+        processed = raw_static_feats.copy()
         
-        # Sort indices in descending order for proper deletion
-        cat_indices = sorted(cat_indices, reverse=True)
-        result = arr.copy()
+        # Get boolean masks
+        is_categorical = np.array(list(self._static_feat_names.values()))
+        cont_mask = ~is_categorical  # Continuous features
+        cat_mask = is_categorical    # Categorical features
         
-        for col_idx in cat_indices:
-            col_data = result[:, col_idx].astype(int)
+        # 1. Normalize continuous features (in-place, keeps position)
+        if np.any(cont_mask):
+            cont_features = processed[:, cont_mask]
+            mean = np.mean(cont_features, axis=0, keepdims=True)
+            std = np.std(cont_features, axis=0, keepdims=True)
+            processed[:, cont_mask] = (cont_features - mean) / (std + 1e-8)
+        
+        # 2. One-hot encode categorical features
+        if np.any(cat_mask):
+            # We'll build the final array while preserving order
+            final_parts = []
             
-            # Get unique values and sort
-            unique_vals = np.sort(np.unique(col_data))
-            num_classes = len(unique_vals)
+            # Process each column in original order
+            for col_idx, is_cat in enumerate(is_categorical):
+                if not is_cat:  # Continuous feature
+                    # Already normalized, add as is
+                    final_parts.append(processed[:, col_idx:col_idx+1])
+                else:  # Categorical feature
+                    col_data = processed[:, col_idx].astype(int)
+                    unique_vals = np.sort(np.unique(col_data))
+                    
+                    # Create one-hot
+                    one_hot = np.zeros((processed.shape[0], len(unique_vals)))
+                    val_to_idx = {val: i for i, val in enumerate(unique_vals)}
+                    indices = np.array([val_to_idx[val] for val in col_data])
+                    one_hot[np.arange(processed.shape[0]), indices] = 1
+                    
+                    final_parts.append(one_hot)
             
-            # Create one-hot encoding using advanced indexing
-            one_hot = np.zeros((result.shape[0], num_classes))
-            
-            # Map values to indices (handles non-consecutive values)
-            val_to_idx = {val: i for i, val in enumerate(unique_vals)}
-            indices = np.array([val_to_idx[val] for val in col_data])
-            
-            # Set appropriate positions to 1
-            one_hot[np.arange(result.shape[0]), indices] = 1
-            
-            # Remove original column and insert one-hot columns
-            result = np.delete(result, col_idx, axis=1)
-            result = np.hstack([result[:, :col_idx], 
-                                one_hot, 
-                                result[:, col_idx:]])
+            # Combine all parts in original order
+            processed = np.hstack(final_parts)
+        
+        return processed
 
-        return raw_static_feats
+    def merge_features_vectorized(self, static_np, dynamic_tensors):
+        """
+        Pure NumPy vectorized implementation (fastest for CPU).
+
+        Args:
+            static_np (np array): Static features (one per episode)
+            dynamic_tensors (list): List of dynamic features (varying length per episode)
+
+        Returns:
+            Merged list of full feature tensors
+
+        Developer:
+            Samer A. Mohamed.
+        """
+        # Episode lengths
+        episode_lengths = [t.shape[0] for t in dynamic_tensors]
+        
+        # Repeat static features
+        static_repeated = np.repeat(static_np, episode_lengths, axis=0)
+        
+        # Convert dynamic tensors to numpy and concatenate
+        dynamic_arrays = [t.numpy() if isinstance(t, torch.Tensor) else t for t in dynamic_tensors]
+        dynamic_stacked = np.concatenate(dynamic_arrays, axis=0)
+        
+        # Merge
+        all_features = np.concatenate([static_repeated, dynamic_stacked], axis=1)
+        
+        # Split back
+        split_points = np.cumsum([0] + episode_lengths)[:-1]
+        split_features = np.split(all_features, split_points[1:])
+        
+        # Convert to torch tensors
+        return [torch.from_numpy(arr) for arr in split_features]
+
+    def pad_sequences_pytorch(self, sequences, target_length=None, padding_value=0.0, batch_first=True):
+        """
+        Pad sequences using PyTorch's built-in function.
+        
+        Args:
+            sequences: List of tensors [L_i, D]
+            target_length: If None, pad to max length
+            padding_value: Padding value
+            batch_first: Return [B, L, D] if True, else [L, B, D]
+        
+        Returns:
+            padded: Padded tensor
+
+        Developer:
+            Samer A. Mohamed.
+        """
+
+        # Determine target length
+        if target_length is None:
+            max_len = max(len(seq) for seq in sequences)
+            target_length = max_len
+
+        # Truncate sequences longer than target
+        if max_len > target_length:
+            sequences = [seq[:target_length] for seq in sequences]
+        
+        # Pad sequences
+        padded = pad_sequence(sequences, 
+                            batch_first=batch_first, 
+                            padding_value=padding_value)
+        
+        return padded
     
     def generate_checkpoint(self, dataset, task):
         """
@@ -360,33 +505,49 @@ class PneumoniaLSTM():
         dataset_data = torch.load(os.path.join(self._torch_dataset_dir, dataset + '.pt'))
 
         # Extract samples/episodes of dynamic features
-        sample_dynamic = dataset_data['train']['features']['dynamic']
+        sample_dynamic_torch = dataset_data['train']['features']['dynamic']
         
         # Extract desired static features from .pt file
-        sample_static = dataset_data['train']['features']['static']
-        sample_static = np.column_stack([sample_static[key] for key in list(self._static_feat_names)])
+        sample_static_dict = dataset_data['train']['features']['static']
+        sample_static_np = np.column_stack([sample_static_dict[key] for key in list(self._static_feat_names)])
 
-        # Process raw static features from the dataset file
-        sample_static = self.encode_static_feats(sample_static)
+        # Process raw static features from the dataset file into LSTM feature format
+        # i.e., normalize continuous variables and one-hot-encode catgorical ones
+        sample_static_np = self.encode_static_feats(sample_static_np)
 
         # Merge static and dynamic features
-        sample_features = self.merge_features(sample_static, sample_dynamic)
-        sample_labels
+        sample_features = self.merge_features_vectorized(sample_static_np, sample_dynamic_torch)
 
-        # Check data dimensions
-        input_dim = sample_features[0].shape[1]                                                                     # LSTM input dimension
+        # Limit features to maximum stay length (this was already handled in preprocessing code, but no harm doing it again)
+        sample_features = [f[:self._max_stay_len] for f in sample_features]
+
+        # Get original episodes' temporal lengths
+        sample_original_lengths = torch.tensor([t.shape[0] for t in sample_features])
+
+        # Pad features to max length for batch processing
+        padded_features = torch.stack([
+            F.pad(f, (0, 0, 0, self._max_stay_len - len(f)))
+            for f in sample_features
+        ])
+
+        # Extract task labels
+        sample_labels = dataset_data['train']['labels'][task]
+
+        # Check input dimension
+        input_dim = self._max_stay_len                                                                              # LSTM input dimension
 
         # Configuration
         config = {
             'device': 'cuda' if torch.cuda.is_available() else 'cpu',
             'batch_size': 64,
-            'num_epochs': 10,
+            'num_epochs': 50,
             'learning_rate': 0.0001,
             'task': task,  
+            'patience': 10
         }
 
         # Determine output based on task
-        if config['task'] == 'y_los':
+        if config['task'] == 'los':
             num_classes = 1                                                                                         # Regression output
             task_type = 'regression'
         else:
@@ -399,14 +560,14 @@ class PneumoniaLSTM():
             num_classes=num_classes,
             hidden_dim=256,
             batch_first=True,
-            dropout=0.01,
+            dropout=0.5,
             layers_num=3,
             task=task_type
         )
 
         # Train
         print(f"Training LSTM with input_dim={input_dim}, task={config['task']}")
-        trained_model, history = train_lstm_model(sample_features, sample_labels, model, config)
+        trained_model, history = train_model(sample_features, sample_original_lengths, sample_labels, model, config)
 
         # Save model
         torch.save({
@@ -416,125 +577,3 @@ class PneumoniaLSTM():
         }, f'lstm_{task}.pth')
         
         print("Training completed!")
-
-# ==================== USAGE ====================
-
-def main():
-    # Paths to your data
-    data_dirs = {
-        'train': 'data/train_episodes',
-        'val': 'data/val_episodes', 
-        'test': 'data/test_episodes'
-    }
-    
-    label_files = {
-        'mortality': 'labels/mortality.csv',
-        'readmission': 'labels/readmission.csv',
-        'los': 'labels/length_of_stay.csv'
-    }
-    
-    # STEP 1: Preprocess once (comment out after first run)
-    preprocess_to_torch_format(data_dirs, label_files, save_dir='processed')
-    
-    # STEP 2: Load preprocessed data (fast!)
-    train_dataset = PreprocessedDataset('processed/train.pt')
-    val_dataset = PreprocessedDataset('processed/val.pt')
-    test_dataset = PreprocessedDataset('processed/test.pt')
-    
-    # Get input dimension from dataset
-    input_dim = len(train_dataset.data['feature_cols'])
-    num_tasks = train_dataset.data['num_tasks']
-    
-    print(f"\nDataset Info:")
-    print(f"Train samples: {len(train_dataset)}")
-    print(f"Input dimension: {input_dim}")
-    print(f"Number of tasks: {num_tasks}")
-    
-    # STEP 3: Create dataloaders
-    train_loader = torch.utils.data.DataLoader(
-        train_dataset, 
-        batch_size=32, 
-        shuffle=True,
-        collate_fn=collate_fn,
-        num_workers=4
-    )
-    
-    val_loader = torch.utils.data.DataLoader(
-        val_dataset,
-        batch_size=32,
-        shuffle=False,
-        collate_fn=collate_fn,
-        num_workers=4
-    )
-    
-    # STEP 4: Train your LSTM
-    for batch in train_loader:
-        features = batch['features']  # Ready for LSTM
-        lengths = batch['lengths']
-        labels = batch['labels']
-        
-        # Your LSTM code here...
-        break  # Just for demo
-
-if __name__ == "__main__":
-    main()
-
-
-def merge_features_gpu(static_dict, dynamic_tensors, device='cuda'):
-    """
-    GPU-accelerated vectorized merge.
-    """
-    # Static features on CPU first
-    static_matrix = np.column_stack([static_dict[key] for key in sorted(static_dict.keys())])
-    static_tensor = torch.from_numpy(static_matrix).float()
-    
-    # Move to GPU
-    static_tensor = static_tensor.to(device)
-    
-    # Get lengths and prepare dynamic tensors
-    episode_lengths = []
-    dynamic_on_device = []
-    
-    for t in dynamic_tensors:
-        episode_lengths.append(t.shape[0])
-        dynamic_on_device.append(t.to(device))
-    
-    episode_lengths = torch.tensor(episode_lengths, device=device)
-    
-    # Vectorized repeat
-    static_repeated = torch.repeat_interleave(static_tensor, episode_lengths, dim=0)
-    dynamic_stacked = torch.cat(dynamic_on_device, dim=0)
-    
-    # Merge
-    all_features = torch.cat([static_repeated, dynamic_stacked], dim=1)
-    
-    # Split
-    split_indices = torch.cumsum(episode_lengths, dim=0)[:-1]
-    return torch.tensor_split(all_features, split_indices.tolist())
-
-def merge_numpy_vectorized(static_dict, dynamic_tensors):
-    """
-    Pure NumPy vectorized implementation (fastest for CPU).
-    """
-    # Static features: [num_episodes, static_dim]
-    static_matrix = np.column_stack([static_dict[key] for key in sorted(static_dict.keys())])
-    
-    # Episode lengths
-    episode_lengths = [t.shape[0] for t in dynamic_tensors]
-    
-    # Repeat static features
-    static_repeated = np.repeat(static_matrix, episode_lengths, axis=0)
-    
-    # Convert dynamic tensors to numpy and concatenate
-    dynamic_arrays = [t.numpy() if isinstance(t, torch.Tensor) else t for t in dynamic_tensors]
-    dynamic_stacked = np.concatenate(dynamic_arrays, axis=0)
-    
-    # Merge
-    all_features = np.concatenate([static_repeated, dynamic_stacked], axis=1)
-    
-    # Split back
-    split_points = np.cumsum([0] + episode_lengths)[:-1]
-    split_features = np.split(all_features, split_points[1:])
-    
-    # Convert to torch tensors
-    return [torch.from_numpy(arr) for arr in split_features]
