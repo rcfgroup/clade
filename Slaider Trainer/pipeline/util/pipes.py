@@ -35,13 +35,16 @@ import copy
 
 # ==================== POSTPROCESSING ====================
 
-def postprocess_to_torch_format(dataset, save_dir):
+def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test_dir, max_stay_len):
     """
-    Convert all CSV files to PyTorch tensors for training.
+    Convert all CSV files to PyTorch tensors for training/internal evaluation.
     
     Args:
         dataset (str): {'MIMIC4', 'CAPAI', etc.}
-        save_dir (str): Where to save processed tensors.
+        task_csv_dir (str): Directory from which to retrieve task preprocessed csv files.
+        save_train_dir (str): Directory to which training tensors are saved.
+        save_test_dir (str): Directory to which test tensors are saved.
+        max_stay_len (int): Maximum acceptable stay length in hours.
 
     Returns:
         N/A.
@@ -55,71 +58,69 @@ def postprocess_to_torch_format(dataset, save_dir):
         'train': 
         {
             'features': 
-            {
-                'dynamic': [], 
-                'static': []
-            },
+            {},
             'labels': 
             {
                 'mortality': [],
                 'deterioration': [],
                 'los': []
-            }, 
-            'metadata': []
+            }
         }, 
         'val': 
         {
             'features':
-            { 
-                'dynamic': [], 
-                'static': []
-            }
+            {},
             'labels': 
             {
                 'mortality': [],
                 'deterioration': [],
                 'los': []
-            }, 
-            'metadata': []
+            }
         }, 
         'test': 
         {
             'features': 
-            {
-                'dynamic': [], 
-                'static': []
-            },
+            {},
             'labels': 
             {
                 'mortality': [],
                 'deterioration': [],
                 'los': []
-            }, 
-            'metadata': []
-        }
+            }
+        },
+        'max_stay_length': max_stay_len
     }
     splits = list(dataset_data.keys())
 
     # Processing csv files
-    print(f'LOG: processing raw task dataset files into usable torch files...')
+    print(f'LOG: processing raw training task dataset files into usable torch files...')
     for split in splits:
         # Get unique episodes within the list file
         print(f'LOG: Handling {split} split...')
-        list_file = pd.read_csv(os.path.join(save_dir, split + '_listfile.csv'))                                    # Read the list file
+        list_file = pd.read_csv(os.path.join(task_csv_dir, dataset, split + '_listfile.csv'))                       # Read the split's list file
         list_file.columns = list_file.columns.str.lower()                                                           # Confirm list file columns are lowercase
         unique_episodes = list_file['episode_file'].unique()                                                        # Unique episodes/stays within file
+        order_count = 0                                                                                             # Episode order within split
 
         # Loop over episodes
-        label_list = []
         for episode in unique_episodes:
             # Vital signs/dynamic features
             if split == 'train' or split == 'val':
-                dynamic_features_df = pd.read_csv(os.path.join(save_dir, 'train', episode))                         # Read episode vital signs raw file
+                dynamic_features_df = pd.read_csv(os.path.join(task_csv_dir, dataset, 'train', episode))            # Read episode vital signs raw file
             else:
-                dynamic_features_df = pd.read_csv(os.path.join(save_dir, 'test', episode))                          # Read episode vital signs raw file
+                dynamic_features_df = pd.read_csv(os.path.join(task_csv_dir, dataset, 'test', episode))             # Read episode vital signs raw file
+
+            # Skip episode if stay length exceeds threshold
+            if len(dynamic_features_df) > max_stay_len:
+                continue
                 
             # Run only once, since this repeats for each episode
             if split == splits[0] and episode == unique_episodes[0]:
+                # Episode order within split (initialized as empty)
+                dataset_data['train']['episode_order'] = []
+                dataset_data['val']['episode_order'] = []
+                dataset_data['test']['episode_order'] = []              
+
                 # Demographic/static features
                 static_feature_cols = [feat for feat in list_file.columns if feat not in ['episode_file', 
                     'timer', 'stay_id', 'hadm_id', 'y_m', 'y_d', 'y_los']]                                          # Include static features that are recognized by the csv file
@@ -127,8 +128,8 @@ def postprocess_to_torch_format(dataset, save_dir):
 
                 # Construct static data dictionary
                 dataset_data['train']['features']['static'] = {key: [] for key in static_feature_cols}
-                dataset_data['val']['features']['static'] = dataset_data['train']['features']['static'] 
-                dataset_data['test']['features']['static'] = dataset_data['train']['features']['static'] 
+                dataset_data['val']['features']['static'] = {key: [] for key in static_feature_cols}
+                dataset_data['test']['features']['static'] = {key: [] for key in static_feature_cols}
 
                 # Labels
                 label_cols = ['y_m', 'y_d', 'y_los']                                                                # Include desired tasks that are recognized by the csv file
@@ -138,23 +139,93 @@ def postprocess_to_torch_format(dataset, save_dir):
                         if col != 'Hours']                                                                          # Include desired features that are recognized by the csv file
                 print(f'LOG: utilizing the following acceptable vital signs: {dynamic_feature_cols}')
 
+                # Construct dynamic data dictionary
+                dataset_data['train']['features']['dynamic'] = {key: [] for key in dynamic_feature_cols}
+                dataset_data['val']['features']['dynamic'] = {key: [] for key in dynamic_feature_cols}
+                dataset_data['test']['features']['dynamic'] = {key: [] for key in dynamic_feature_cols}
+
+                # Initialize metadata with feature information
+                dataset_data['train']['metadata'] = {
+                    'dataset_name': dataset,
+                    'creation_date': pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'static_features': {
+                        'names': static_feature_cols,
+                        'count': len(static_feature_cols),
+                        'description': 'Patient demographic/static variables (one per episode)'
+                    },
+                    'dynamic_features': {
+                        'names': dynamic_feature_cols,
+                        'count': len(dynamic_feature_cols),
+                        'description': 'Vital signs/time-varying measurements (per timepoint)'
+                    },
+                    'labels': {
+                        'names': ['mortality, deterioration, length-of-stay'],
+                        'original_columns': label_cols,
+                        'count': 3,
+                        'tasks': {
+                            'mortality': 'Binary classification: patient mortality (0=survived, 1=died)',
+                            'deterioration': 'Binary classification: patient deterioration (0=stable, 1=deteriorated)',
+                            'los': 'Regression: length of stay in hours'
+                        },
+                        'description': 'Labels are flattened 1D tensors (one value per timepoint)'
+                    },
+                    'data_structure': {
+                        'features': {
+                            'dynamic': 'List of tensors, each shape (episode_length, n_dynamic_features)',
+                            'static': 'Dictionary of lists, each list length = n_episodes'
+                        },
+                        'labels': 'Dictionary of 1D tensors, total length = sum of all episode_lengths',
+                        'metadata': 'This dictionary with dataset information'
+                    }
+                }
+                
+                # Copy metadata to other splits
+                dataset_data['val']['metadata'] = dataset_data['train']['metadata'].copy()
+                dataset_data['test']['metadata'] = dataset_data['train']['metadata'].copy()
+
             # Episode dataframes
             merged_static_label_df_episode = list_file[list_file['episode_file']==episode][['timer'] \
                 + static_feature_cols + label_cols]
 
             # Merge dataframes to maintain order
-            merged = pd.merge(dynamic_features_df, merged_static_label_df_episode, left_on='Hours', 
-                right_on='timer', how='inner')
+            merged = pd.merge(dynamic_features_df.sort_values('Hours'), merged_static_label_df_episode, left_on='Hours', 
+                right_on='timer', how='inner').drop(columns=['Hours', 'timer']) 
 
             # Add to dictionary
+            dataset_data[split]['episode_order'].append(order_count)                                                # Append episode order
             for key in static_feature_cols:
-                dataset_data[split]['features']['static'][key].append(merged[key].values[0])                        # Separate demographic variables for episode
-            label_list.append(merged[label_cols])                                                                   # Separate labels for episode 
-            dataset_data[split]['features']['dynamic'].append(torch.tensor(merged[dynamic_feature_cols].values,
-               dtype=torch.float32))                                                                                # Separate vital signs for episode
+                dataset_data[split]['features']['static'][key].append(torch.tensor(merged[key].values[0],
+                    dtype=torch.float32))                                                                           # Separate demographic variables for episode
+            for key in label_cols:
+                dataset_data[split]['labels'][key].append(merged[key].values)                                       # Separate labels for episode
+            for key in dynamic_feature_cols:
+                dataset_data[split]['features']['dynamic'][key].append(torch.tensor(merged[key].values,
+                    dtype=torch.float32))                                                                           # Separate dynamic variables/vital signs for episode
 
-    print(f'LOG: dataset saved to: {os.path.join(save_dir, dataset + ".pt")}')
-    torch.save(dataset_data, os.path.join(save_dir, dataset + ".pt"))
+            # Increment episode order
+            order_count+=1
+
+        # Convert episode_order to 1D tensor
+        dataset_data[split]['episode_order'] = torch.tensor(dataset_data[split]['episode_order'], dtype=torch.int32)
+        
+        # Convert labels to 1D tensor
+        for key in label_cols:
+            dataset_data[split]['labels'][key] = torch.tensor(np.concatenate(dataset_data[split]['labels'][key]), dtype=torch.float32)
+
+        # Convert totality of dynamic features to a concatenated 2D tensor (per time point)
+        for key in dynamic_feature_cols:
+            dataset_data[split]['features']['dynamic'][key] = torch.cat(dataset_data[split]['features']['dynamic'][key], dim=0)
+
+        # Convert totality of static features to a concatenated 2D tensor (per episode)
+        for key in static_feature_cols:
+            dataset_data[split]['features']['static'][key] = torch.stack(dataset_data[split]['features']['static'][key], dim=0).unsqueeze(1)
+
+        if split == 'train' or split == 'val':
+            print(f'LOG: {split} split saved to: {os.path.join(save_train_dir, dataset + "_" + split + ".pt")}')
+            torch.save(dataset_data[split], os.path.join(save_train_dir, dataset + "_" + split + ".pt"))
+        else:
+            print(f'LOG: {split} split saved to: {os.path.join(save_test_dir, dataset + ".pt")}')
+            torch.save(dataset_data[split], os.path.join(save_test_dir, dataset + ".pt"))
 
 
 # ==================== LSTM Pneumonia Pipeline ====================
@@ -178,7 +249,7 @@ class PneumoniaLSTM():
 
         self._torch_dataset_dir = ds_path
         self._static_feat_names = static_feats
-        self._max_stay_len = 240
+        self._max_stay_len = 236
 
     def train_model(padded_features, lengths_tensor, labels_tensor, model, config):
         """
@@ -501,8 +572,8 @@ class PneumoniaLSTM():
             Samer A. Mohamed.
         """
 
-        # Load your data
-        dataset_data = torch.load(os.path.join(self._torch_dataset_dir, dataset + '.pt'))
+        # Load your data 
+        dataset_data = torch.load(os.path.join(self._torch_dataset_dir, dataset + '_train.pt'))
 
         # Extract samples/episodes of dynamic features
         sample_dynamic_torch = dataset_data['train']['features']['dynamic']

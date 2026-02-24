@@ -3,7 +3,7 @@ Developed on Tue December 23 2025
 
 Description:
 
-This code defines classes for model prototypes that handle electronic health records' sequential/temporal data.  
+This code defines classes for LSTM model training and checkpoint generation for pneumonia prognostic tasks.  
 
 @developer: Samer Ahmed (sama11@leicester.ac.uk)
 @supervisor: Rob Free (rob.free@leicester.ac.uk)
@@ -14,6 +14,9 @@ This code defines classes for model prototypes that handle electronic health rec
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+# ==================== LSTM classes ====================
 
 class LSTM(nn.Module):
     """
@@ -26,8 +29,8 @@ class LSTM(nn.Module):
         layers_num (int): number of LSTM layers.
         task (str): the prognostic task (e.g., los, mortality, deterioration).
         do (float): dropout hyperparameter to reduce overfitting.
-        feats_dim (int): the size of the output features from the LSTM backbone (LSTM final hidden state).
-        dense_layer (torch.Tensor): the fully-connected layer that processes backbone features into useful outputs.
+        feats_dim (int): the size of the output representation from the LSTM backbone (LSTM final hidden state).
+        dense_layer (torch.Tensor): the fully-connected layer that processes backbone representation into useful outputs.
 
     Reviewer:
         Samer A. Mohamed.
@@ -155,3 +158,146 @@ class LSTM(nn.Module):
             out = torch.sigmoid(out) # Add sigmoid for mortality probability, but use raw output for regression (i.e., length of stay)
         
         return out, feats
+
+
+class LSTM_Dataset(Dataset):
+    """
+    This class inherits from the original utils.data class. 
+    
+    It is used to reshape the standard data from the .pt file into the LSTM's input/output format.
+
+    Attributes:
+        episode_order_per_sample (torch.Tensor): 1D tensor representing episode order per time sample (no. of time samples, ).
+        dynamic_feats_per_sample (torch.Tensor): 2D tensor of size (no. of time samples, no. of vital signs).
+        static_feats_per_stay (torch.Tensor): 2D tensor of size (no. of episodes, no. of static features)
+        labels_per_sample (torch.Tensor): 1D tensor of size (no. of time samples, ).
+        max_seq_length (int): Maximum temporal sequence size for the LSTM.
+        episode_starts (torch.Tensor): Pre-computed episode start indices for O(1) lookup
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    def __init__(self, episode_order_per_sample, dynamic_feats_per_sample, static_feats_per_stay, labels_per_sample, max_seq_length):
+        """
+        Initialize dataset function: initializes the dataset that the model is going to use.
+    
+        Args:
+            episode_order_per_sample (torch.Tensor): 1D integer tensor representing episode id per time sample (no. of time samples, ).
+            dynamic_feats_per_sample (torch.Tensor): 2D float tensor of size (no. of time samples, no. of vital signs).
+            static_feats_per_stay (torch.Tensor): 2D float tensor of size (no. of episodes, no. of static features)
+            labels_per_sample (torch.Tensor): 1D float tensor of size (no. of time samples, ).
+            max_seq_length (int): Maximum temporal sequence size for the LSTM.
+    
+        Returns:
+            N/A.
+
+        Raises:
+            N/A.
+    
+        Developer:
+            Samer A. Mohamed.
+        """
+        self.episode_order_per_sample = episode_order_per_sample
+        self.dynamic_feats_per_sample = dynamic_feats_per_sample
+        self.static_feats_per_stay = static_feats_per_stay
+        self.labels_per_sample = labels_per_sample
+        self.max_seq_length = max_seq_length
+        self.episode_starts = self._compute_episode_starts()
+    
+    def _compute_episode_starts(self):
+        """Find the start index of each episode"""
+        # Find where episode order changes
+        changes = torch.where(self.episode_order_per_sample[:-1] != self.episode_order_per_sample[1:])[0] + 1
+        
+        # Start indices for each episode
+        starts = torch.cat([torch.tensor([0]), changes])
+        
+        # Create array where index = episode_order, value = start index
+        # Since episode_order goes 0,1,2,..., we can use it directly as index
+        num_episodes = len(self.static_feats_per_stay)
+        episode_starts = torch.zeros(num_episodes, dtype=torch.long)
+        
+        for ep_order in range(num_episodes):
+            if ep_order < len(starts):
+                episode_starts[ep_order] = starts[ep_order]
+            else:
+                # Handle case where some episodes might be missing? (shouldn't happen)
+                episode_starts[ep_order] = len(self.labels_per_sample)
+        
+        return episode_starts
+    
+    def __len__(self):
+        """Return the total size of the dataset"""
+        return len(self.labels_per_sample)
+    
+    def __getitem__(self, idx):
+        """
+        Return ONE sample from the dataset at index 'idx'
+
+        Args:
+            idx (int): Index of the sequence to be fed to the lstm or grouped within a batch.
+        
+        Returns:
+            tuple (sample, label) 
+
+        Developer:
+            Samer A. Mohamed.
+        """
+        # Get episode order for this sample
+        ep_order = self.episode_order_per_sample[idx].item()
+        
+        # Get episode start using pre-computed array (O(1)!)
+        episode_start = self.episode_starts[ep_order]
+        
+        # Extract dynamic sequence from episode start to current index
+        dynamic_seq = self.dynamic_feats_per_sample[episode_start:idx+1]
+        
+        # Get static features for this episode (ep_order is the correct index!)
+        static_feat = self.static_feats_per_stay[ep_order]  # [D_static]
+        
+        # Replicate static features for each timepoint
+        static_seq = static_feat.unsqueeze(0).repeat(len(dynamic_seq), 1)  # [seq_len, D_static]
+        
+        # Concatenate static and dynamic features
+        sample = torch.cat([static_seq, dynamic_seq], dim=1)  # [seq_len, D_static + D_dyn]
+        
+        # Pad to max_seq_length
+        original_length = len(sample)
+        if original_length < self.max_seq_length:
+            pad_size = self.max_seq_length - len(sample)
+            padding = torch.zeros(pad_size, sample.shape[1], dtype=sample.dtype)
+            sample = torch.cat([sample, padding], dim=0)
+        
+        return {
+            'sequence': sample, 
+            'label': self.labels_per_sample[idx], 
+            'actual_length': original_length
+        }
+
+# ==================== LSTM helper functions ====================
+
+def dynamic_collate(batch):
+    """
+    Collate function: helper function used by the data loader of the LSTM.
+
+    Returns:
+        sequences (torch.Tensor): 3D tensor representing batch of sequences to feed to the LSTM.
+        lengths (torch.Tensor): 1D tensor of original sequence lengths before padding.
+        labels (torch.Tensor): 1D tensor of sequence labels for the batch.
+
+    Raises:
+        N/A.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    # Stack sequences (they're already padded to max_len)
+    sequences = torch.stack([item['sequence'] for item in batch])  # [B, max_len, D_dyn]
+    lengths = torch.tensor([item['actual_length'] for item in batch])  # [B]
+    labels = torch.tensor([item['label'] for item in batch])
+    
+    return {
+        'sequences': sequences,
+        'lengths': lengths,
+        'labels': labels
+    }
