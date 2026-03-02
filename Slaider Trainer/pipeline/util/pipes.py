@@ -15,6 +15,7 @@ Each pipeline handles dataset postprocessing, loading, training and inference.
 
 import pandas as pd
 import torch
+import torch.nn.functional as F
 from pathlib import Path
 import glob
 import os
@@ -227,6 +228,118 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             print(f'LOG: {split} split saved to: {os.path.join(save_test_dir, dataset + ".pt")}')
             torch.save(dataset_data[split], os.path.join(save_test_dir, dataset + ".pt"))
 
+
+def one_hot_encode(self, feat, categ_max):
+    """
+    Encode categorical features using one-hot encoding.
+    
+    Args:
+        feat (torch.Tensor): 1D feature tensor containing integer categorical values 
+                              in range [0, categ_max].
+        categ_max (int): Maximum categorical value (inclusive). Number of classes = categ_max + 1.
+    
+    Returns:
+        encoded_feat (torch.Tensor): One-hot encoded tensor of shape (len(feat), categ_max + 1)
+                                      with dtype float32.
+    
+    Raises:
+        ValueError: If feat contains values outside [0, categ_max].
+        TypeError: If feat is not a torch.Tensor or not 1D.
+    
+    Developer:
+        Samer A. Mohamed.
+    """
+    
+    # Input validation
+    if not isinstance(feat, torch.Tensor):
+        raise TypeError(f"Expected torch.Tensor, got {type(feat).__name__}")
+    
+    if feat.dim() != 1:
+        raise ValueError(f"Expected 1D tensor, got {feat.dim()}D")
+    
+    if categ_max < 0:
+        raise ValueError(f"categ_max must be >= 0, got {categ_max}")
+    
+    # Check if values are within range
+    if feat.min() < 0 or feat.max() > categ_max:
+        raise ValueError(f"feat values must be in [0, {categ_max}]. "
+                         f"Got min={feat.min()}, max={feat.max()}")
+    
+    # Number of classes = categ_max + 1
+    num_classes = categ_max + 1
+    
+    # Convert to long if needed
+    if feat.dtype not in [torch.long, torch.int64]:
+        feat = feat.int64()
+    
+    # Create one-hot encoding
+    encoded_feat = F.one_hot(feat, num_classes=num_classes)
+    
+    # Convert to float32 (default for neural networks)
+    encoded_feat = encoded_feat.float()
+    
+    return encoded_feat
+    
+def normalize(self, mean=None, sigma=None, feat):
+    """
+    Normalize continuous variables.
+    
+    Args:
+        mean (float, optional): Mean of the feature. If None, computed from feat.
+        sigma (float, optional): Standard deviation of the feature. If None, computed from feat.
+        feat (torch.Tensor): 1D tensor representing feature vector.
+    
+    Returns:
+        normalized_feat (torch.Tensor): Normalized feature tensor (z-score normalized).
+        mean (float): Mean of the feature (either provided or computed).
+        sigma (float): Standard deviation of the feature (either provided or computed).
+    
+    Raises:
+        TypeError: If feat is not a torch.Tensor.
+        ValueError: If feat is not 1D, or if sigma is 0, or if feat has no elements.
+    
+    Developer:
+        Samer A. Mohamed.
+    """
+    
+    # Input validation
+    if not isinstance(feat, torch.Tensor):
+        raise TypeError(f"Expected torch.Tensor, got {type(feat).__name__}")
+    
+    if feat.dim() != 1:
+        raise ValueError(f"Expected 1D tensor, got {feat.dim()}D")
+    
+    if feat.numel() == 0:
+        raise ValueError("Input tensor is empty")
+    
+    # Compute statistics if not provided
+    if mean is None:
+        mean = torch.mean(feat.float()).item()
+    else:
+        # Ensure mean is float
+        mean = float(mean)
+    
+    if sigma is None:
+        # Use unbiased estimator (ddof=1) for sample standard deviation
+        if feat.numel() > 1:
+            sigma = torch.std(feat.float(), unbiased=True).item()
+        else:
+            # For single element, standard deviation is 0
+            sigma = 0.0
+    else:
+        sigma = float(sigma)
+    
+    # Check for zero standard deviation
+    if sigma == 0:
+        # If sigma is zero, all values are identical
+        # Return zeros (or you could return original values)
+        normalized_feat = torch.zeros_like(feat, dtype=torch.float32)
+        print(f"Warning: Zero standard deviation detected. Returning zeros.")
+    else:
+        # Perform z-score normalization
+        normalized_feat = (feat.float() - mean) / sigma
+    
+    return normalized_feat, mean, sigma
 
 # ==================== LSTM Pneumonia Pipeline ====================
 

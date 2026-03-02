@@ -157,7 +157,7 @@ class LSTM(nn.Module):
         if self.task == 'mortality' or self.task == 'deterioration':
             out = torch.sigmoid(out) # Add sigmoid for mortality probability, but use raw output for regression (i.e., length of stay)
         
-        return out, feats
+        return out
 
 
 class LSTM_Dataset(Dataset):
@@ -274,9 +274,9 @@ class LSTM_Dataset(Dataset):
             'actual_length': original_length
         }
 
-# ==================== LSTM helper functions ====================
+# ==================== LSTM utility functions ====================
 
-def dynamic_collate(batch):
+def lstm_collate(batch):
     """
     Collate function: helper function used by the data loader of the LSTM.
 
@@ -301,3 +301,169 @@ def dynamic_collate(batch):
         'lengths': lengths,
         'labels': labels
     }
+
+def postprocess_features(feat_dict, description):
+    """
+    Feature postprocessing function: extracts standardized feature tensors from original dataset dictionary.
+
+    Args:
+        feat_dict (dict): Feature dictionary.
+        description (dict): Dictionary containing feature description.
+
+    Returns:
+        postprocessed_tensor (torch.Tensor): postprocessed feature tensor.
+
+    Raises:
+        N/A.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+
+    # Prepare features
+    processed_features = []
+    for key, desc in description.items():
+        feat = feat_dict[key]
+        
+        if desc['is_categorical']:
+            proc = one_hot_encode(feat, desc['categ_max'])  # (N, C)                                                                       # One-hot encoding 
+        else:
+            proc, _. _ = normalize(feat)[0].unsqueeze(1)  # (N, 1)                                                                         # Normalization
+        
+        processed_features.append(proc)                                                                                                    # Grouping
+
+    postprocessed_tensor = torch.cat(processed_features, dim=1)                                                                            # Concatenate along feature dimension
+
+def train_model(dataset_path, task, feat_description):
+    """
+    Training function: train model on torch dataset.
+
+    Args:
+        dataset_path (string): Dataset path.
+        task (string): Prognostic task name.
+        feat_description (dict): Dictionary containing feature description.
+
+    Returns:
+        model (torch object): Trained model.
+
+    Raises:
+        N/A.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+
+    # Load data
+    dataset_data = torch.load(dataset_path)
+    
+    # Prepare features (extraction, one-hot encoding, normalization, and grouping)
+    static_features_per_stay_train = postprocess_features(dataset_data['train']['features']['static'], 
+        feat_description['static'])             
+    dynamic_features_per_sample_train = postprocess_features(dataset_data['train']['features']['dynamic'], 
+        feat_description['dynamic'])
+    labels_per_sample_train = dataset_data['train']['labels'][task]
+    
+    # Create dataset objects
+    train_dataset = LSTM_Dataset(
+        episode_order_per_sample=dataset_data['train']['episode_order'],
+        dynamic_feats_per_sample=postprocess_features(dataset_data['train']['features']['dynamic']), 
+        static_feats_per_stay=postprocess_features(dataset_data['train']['features']['static'], 
+        feat_description['static']),
+        labels_per_sample=dataset_data['train']['labels'],
+        max_seq_length=dataset_data['max_stay_length']
+    )
+    
+    # Create dataloader
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=64,
+        shuffle=True,
+        collate_fn=lstm_collate,
+        num_workers=4,
+        pin_memory=True
+    )
+    
+    # Initialize model
+    D_static = static_features_per_stay_train.shape[1]
+    D_dyn = dynamic_features_per_sample_train.shape[1]
+    
+    model = LSTM(
+        input_dim=D_static+D_dyn,
+        hidden_dim=256,
+        batch_first=True,
+        num_classes=1,
+        num_layers=3,
+        dropout=0.5,
+        task=task
+    )
+    
+    # Training setup
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = model.to(device)
+    
+    if task == 'los':
+        criterion = nn.SmoothL1Loss()
+    else:
+        # Handle class imbalance
+        pos_weight = (labels_per_sample_train == 0).sum() / (labels_per_sample_train == 1).sum()
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(device))
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    
+    # Training loop
+    model.train()
+    for epoch in range(50):
+        total_loss = 0
+        for batch in train_loader:
+            # Move to device
+            sequences = batch['sequences'].to(device)
+            lengths = batch['lengths'].to(device)
+            labels = batch['labels'].to(device)
+            
+            # Forward pass
+            outputs = model(sequences, lengths)
+            
+            # Calculate loss
+            loss = criterion(outputs, labels)
+            
+            # Backward pass
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            
+            total_loss += loss.item()
+        
+        print(f"Epoch {epoch+1}, Loss: {total_loss/len(train_loader):.4f}")
+    
+    return model
+
+def generate_checkpoint(self, dataset_path, task, feat_description):
+    """
+    Checkpoint generation function.
+
+    Args:
+        dataset_path (string): Dataset path.
+        task (string): Prognostic task name.
+        feat_description (dict): Dictionary containing feature description.
+
+    Returns:
+
+    Raises:
+        N/A.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+    # Train model
+    trained_model = self.train_dynamic_model(dataset_path, task, feat_description)
+    
+    # Save model
+    torch.save({
+        'model_state_dict': trained_model.state_dict(),
+        'config': {
+            'task': task
+        }
+    }, f'lstm_{task}.pth')
+    
+    print("Training completed!")
