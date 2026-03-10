@@ -3,7 +3,7 @@ Developed on Thursday January 15 2026
 
 Description:
 
-The code extracts data from raw task csv files in the preprocessing directory to build production torch datasets (if needed). 
+The code extracts data from raw task csv files in the preprocessing directory to postprocess and build production torch datasets (if needed). 
 
 Then proceeds to train the LSTM model on a specific dataset, and produce a checkpoint with model metadata attached.
 
@@ -19,6 +19,7 @@ import argparse
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from util import postprocess_to_torch_format
+from model import generate_checkpoint
 
 def main():
     """
@@ -29,11 +30,11 @@ def main():
 
     # Dataset name
     parser.add_argument('dataset', type=str, help="Name of the dataset (e.g., MIMIC4, CAPAI).")
+    parser.add_argument('max_hr', type=str, help="Maximum stay length in hours.")
+    parser.add_argument('--task', type=str, help="Training task: mortality, deterioration, and length-of-stay.", default="mortality")
+    parser.add_argument('--post', type=str, help="Consider 30-day post-discharge mortality?.", default="y")
 
     args, _ = parser.parse_known_args()
-
-    # Model parameters / hyperparameters
-    max_stay = 240                                                                                                                                                  # Maximum stay length in hours
 
     # Input and output directories
     child_dir = os.path.dirname(__file__)
@@ -52,8 +53,15 @@ def main():
         else:
             os.makedirs(os.path.join(train_output_dir, args.dataset), exist_ok=True)
             os.makedirs(os.path.join(test_output_dir, args.dataset), exist_ok=True)
-            postprocess_to_torch_format(args.dataset, input_dir, train_output_dir, test_output_dir)
+            postprocess_to_torch_format(dataset=args.dataset, task_csv_dir=input_dir, save_train_dir=train_output_dir, save_test_dir=test_output_dir, post_mortality=args.post)
 
+    # Train the model
+    # Describe the input to the model
+    """
+    features = ['age', 'gender', 'race', 'prev_admit', 'Respiratory rate', 'Heart Rate', 'Systolic blood pressure', 'Diastolic blood pressure',
+    'Pulse blood pressure', 'Temperature', 'Oxygen saturation']
+    generate_checkpoint(os.path.join(train_output_dir, args.dataset, 'train.pt'), args.task, features, int(args.max_hr))
+    """
 
 if __name__ == '__main__':
     main()

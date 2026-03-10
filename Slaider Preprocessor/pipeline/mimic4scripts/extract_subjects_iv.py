@@ -82,7 +82,7 @@ stays = filter_stays_on_age(stays)
 stays = add_inunit_mortality_to_icustays(stays, post_duration=30)
 
 # Identify patients who died in Hospital and those who did not by assigning another mortality label (true or false)
-stays = add_inhospital_mortality(stays, post_duration=30)
+stays = add_inhospital_mortality(stays, post_duration=30, col_name='mortality_inhospital')
 
 """
 Read and Preprocess diagnosis Files to produce diagnoses csv files and deterioration

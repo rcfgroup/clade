@@ -16,11 +16,39 @@ import pandas as pd
 import numpy as np
 import torch
 import torch.nn.functional as F
+import json
 
 
 # ==================== POSTPROCESSING ====================
 
-def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test_dir):
+def extract_split_data(original_dict, split):
+    """
+    Extract data for a specific split from a nested dictionary.
+    
+    Args:
+        original_dict: Dictionary with 'train'/'test' as keys at various levels
+        split: 'train' or 'test' - which split to extract
+    
+    Returns:
+        New dictionary where any dictionary containing 'train' and 'test' keys
+        is replaced by the value under the requested split
+
+    Developer:
+        Samer A. Mohamed
+    """
+
+    # Otherwise, process each key recursively
+    result = {}
+    for key, value in original_dict.items():
+        if key == 'train' or key == 'test':
+            result = original_dict[split]
+        else:
+            result[key] = extract_split_data(value, split)
+    
+    return result
+
+
+def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test_dir, post_mortality):
     """
     Convert all CSV files to PyTorch tensors for training/internal evaluation.
     
@@ -29,6 +57,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
         task_csv_dir (str): Directory from which to retrieve task preprocessed csv files.
         save_train_dir (str): Directory to which training tensors are saved.
         save_test_dir (str): Directory to which test tensors are saved.
+        post_mortality (str): Whether to consider 30 days post-discharge period or not.
 
     Returns:
         N/A.
@@ -47,8 +76,11 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             {
                 'y_m': [],
                 'y_d': [],
-                'y_los': []
-            }
+                'y_los': [],
+                'arrest': []
+            },
+            'stats':
+            {}
         }, 
         'val': 
         {
@@ -58,7 +90,8 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             {
                 'y_m': [],
                 'y_d': [],
-                'y_los': []
+                'y_los': [],
+                'arrest': []
             }
         }, 
         'test': 
@@ -69,11 +102,35 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             {
                 'y_m': [],
                 'y_d': [],
-                'y_los': []
-            }
+                'y_los': [],
+                'arrest': []
+            },
+            'stats':
+            {}
         }
     }
     splits = list(dataset_data.keys())
+
+    # Import dataset statistics into training and test sets
+    print(f'LOG: importing dataset statistics...')
+    stats_path = os.path.join(task_csv_dir, dataset, 'stats.json')
+    try:
+        # Read the statistics file
+        with open(stats_path, 'r') as f:
+            stats = json.load(f)
+
+        # Start filling split statistics
+        for split in ['train', 'test']:
+            # Import split statistics
+            dataset_data[split]['stats'] = extract_split_data(stats, split)
+
+            # Adjust mortality statistics
+            if post_mortality == 'y':
+                dataset_data[split]['stats']['outcome']['mortality'] = dataset_data[split]['stats']['outcome'].pop('mortality_post')
+            else:
+                del dataset_data[split]['stats']['outcome']['mortality_post']
+    except FileNotFoundError:
+        print(f"File not found: {stats_path}")
 
     # Processing csv files
     print(f'LOG: processing raw training task dataset files into usable torch files...')
@@ -83,9 +140,18 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
         list_file = pd.read_csv(os.path.join(task_csv_dir, dataset, split + '_listfile.csv'))                       # Read the split's list file
         list_file.columns = list_file.columns.str.lower()                                                           # Confirm list file columns are lowercase
         unique_episodes = list_file['episode_file'].unique()                                                        # Unique episodes/stays within file
-        order_count = 0                                                                                             # Episode order within split
+
+        # Adjust mortality definition
+        if post_mortality == 'y':
+            list_file = list_file.drop('y_m', axis=1)
+            list_file.rename(columns={'y_m_p': 'y_m'}, inplace=True)
+            mortality_meta = 'Binary classification: patient 30-day postdischarge mortality (0=survived, 1=died)'
+        else:
+            list_file = list_file.drop('y_m_p', axis=1)
+            mortality_meta = 'Binary classification: patient in-hospital mortality (0=survived, 1=died)'
 
         # Loop over episodes
+        order_count = 0                                                                                             # Episode order within split
         for episode in unique_episodes:
             # Vital signs/dynamic features
             if split == 'train' or split == 'val':
@@ -98,20 +164,20 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 # Episode order within split (initialized as empty)
                 dataset_data['train']['episode_order'] = []
                 dataset_data['val']['episode_order'] = []
-                dataset_data['test']['episode_order'] = []              
+                dataset_data['test']['episode_order'] = []       
+
+                # Labels
+                label_cols = ['y_m', 'y_d', 'y_los', 'arrest']                                                      # Include desired tasks/labels that are recognized by the csv file       
 
                 # Demographic/static features
                 static_feature_cols = [feat for feat in list_file.columns if feat not in ['episode_file', 
-                    'timer', 'stay_id', 'hadm_id', 'y_m', 'y_d', 'y_los']]                                          # Include static features that are recognized by the csv file
+                    'timer', 'stay_id', 'hadm_id'] + label_cols]                                                    # Include static features that are recognized by the csv file
                 print(f'LOG: utilizing the following acceptable static features: {static_feature_cols}')
 
                 # Construct static data dictionary
                 dataset_data['train']['features']['static'] = {key: [] for key in static_feature_cols}
                 dataset_data['val']['features']['static'] = {key: [] for key in static_feature_cols}
                 dataset_data['test']['features']['static'] = {key: [] for key in static_feature_cols}
-
-                # Labels
-                label_cols = ['y_m', 'y_d', 'y_los']                                                                # Include desired tasks that are recognized by the csv file
 
                 # Vital signs
                 dynamic_feature_cols = [col for col in dynamic_features_df.columns 
@@ -122,6 +188,10 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 dataset_data['train']['features']['dynamic'] = {key: [] for key in dynamic_feature_cols}
                 dataset_data['val']['features']['dynamic'] = {key: [] for key in dynamic_feature_cols}
                 dataset_data['test']['features']['dynamic'] = {key: [] for key in dynamic_feature_cols}
+
+                # Read dynamic feature characteristics
+                with open(os.path.join(task_csv_dir, dataset, 'channel_info.json'), 'r') as f:
+                    channel_info = f.read()
 
                 # Initialize metadata with feature information
                 dataset_data['train']['metadata'] = {
@@ -135,14 +205,15 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                     'dynamic_features': {
                         'names': dynamic_feature_cols,
                         'count': len(dynamic_feature_cols),
-                        'description': 'Vital signs/time-varying measurements (per timepoint)'
+                        'description': 'Vital signs/time-varying measurements (per timepoint)',
+                        'info': channel_info
                     },
                     'labels': {
                         'names': ['mortality, deterioration, length-of-stay'],
                         'original_columns': label_cols,
-                        'count': 3,
+                        'count': len(label_cols),
                         'tasks': {
-                            'mortality': 'Binary classification: patient mortality (0=survived, 1=died)',
+                            'mortality': mortality_meta,
                             'deterioration': 'Binary classification: patient deterioration (0=stable, 1=deteriorated)',
                             'los': 'Regression: length of stay in hours'
                         },
@@ -150,8 +221,8 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                     },
                     'data_structure': {
                         'features': {
-                            'dynamic': 'List of tensors, each shape (episode_length, n_dynamic_features)',
-                            'static': 'Dictionary of lists, each list length = n_episodes'
+                            'dynamic': 'Dictionary with feature names as keys, each value is a concatenated 1D tensor of shape (total_timepoints,)',
+                            'static': 'Dictionary with feature names as keys, each value is a tensor of shape (n_episodes, 1)'
                         },
                         'labels': 'Dictionary of 1D tensors, total length = sum of all episode_lengths',
                         'metadata': 'This dictionary with dataset information'
@@ -168,10 +239,45 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
 
             # Merge dataframes to maintain order
             merged = pd.merge(dynamic_features_df.sort_values('Hours'), merged_static_label_df_episode, left_on='Hours', 
-                right_on='timer', how='inner').drop(columns=['Hours', 'timer']) 
+                right_on='timer', how='inner').reset_index(drop=True)
+
+            # Relabeling to keep a realistic display of risks
+            if (merged['y_m'].iloc[0] == 0) and (merged['init_ews'].iloc[0] >= 7):
+                # High initial risk, then survival: consider mortality initially then recovery 
+                stable = merged['ews'] < 7
+                groups = (stable != stable.shift()).cumsum()                                                        # Time groups with homogeneous condition
+                last_recovery = merged[(stable) & (groups == groups.iloc[-1])]                                      # Exract last recovery group only if it counts directly toward discharge
+                stab_idx = None
+                if not last_recovery.empty:
+                    # Check if last recovery time group contains a 24h continuous period
+                    cond = last_recovery['ews'] < 7
+                    stable_24 = cond.rolling(24, min_periods=24).sum() == 24
+                    if stable_24.any():
+                        stab_idx = stable_24[stable_24].index[0]
+                merged['y_m'] = 1                                                                                   # Initialise labels
+                if stab_idx is not None:
+                    # Switch labels after stabilisation
+                    merged.loc[merged.index > stab_idx, 'y_m'] = 0
+            if (merged['y_m'].iloc[0] == 0) and (merged['arrest'].iloc[0] == 1):
+                # Cardiac arrest happened, then survival: consider deterioration initially then stability
+                stable = merged['ews'] < 5
+                groups = (stable != stable.shift()).cumsum()                                                        # Time groups with homogeneous condition
+                last_recovery = merged[(stable) & (groups == groups.iloc[-1])]                                      # Exract last recovery group only if it counts directly toward discharge
+                stab_idx = None
+                if not last_recovery.empty:
+                    # Check if last recovery time group contains a 24h continuous period
+                    cond = last_recovery['ews'] < 5
+                    stable_24 = cond.rolling(24, min_periods=24).sum() == 24
+                    if stable_24.any():
+                        stab_idx = stable_24[stable_24].index[0]
+                merged['y_d'] = 1                                                                                   # Initialise labels
+                if stab_idx is not None:
+                    # Switch labels after stabilisation
+                    merged.loc[merged.index > stab_idx, 'y_d'] = 0
+
+            merged = merged.drop(columns=['Hours', 'timer'])
 
             # Add to dictionary
-            dataset_data[split]['episode_order'].append(order_count)                                                # Append episode order
             for key in static_feature_cols:
                 dataset_data[split]['features']['static'][key].append(torch.tensor(merged[key].values[0],
                     dtype=torch.float32))                                                                           # Separate demographic variables for episode
@@ -180,6 +286,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             for key in dynamic_feature_cols:
                 dataset_data[split]['features']['dynamic'][key].append(torch.tensor(merged[key].values,
                     dtype=torch.float32))                                                                           # Separate dynamic variables/vital signs for episode
+            dataset_data[split]['episode_order'].extend([order_count] * len(merged))                                # Append episode order
 
             # Increment episode order
             order_count+=1
@@ -197,7 +304,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
 
         # Convert totality of static features to a concatenated 2D tensor (per episode)
         for key in static_feature_cols:
-            dataset_data[split]['features']['static'][key] = torch.stack(dataset_data[split]['features']['static'][key], dim=0).unsqueeze(1)
+            dataset_data[split]['features']['static'][key] = torch.stack(dataset_data[split]['features']['static'][key], dim=0)
 
         if split == 'train' or split == 'val':
             print(f'LOG: {split} split saved to: {os.path.join(save_train_dir, dataset, split + ".pt")}')
@@ -207,21 +314,21 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             torch.save(dataset_data[split], os.path.join(save_test_dir, dataset, split + ".pt"))
 
 
-def one_hot_encode(self, feat, categ_max):
+def one_hot_encode(feat, categ_min, categ_max):
     """
     Encode categorical features using one-hot encoding.
     
     Args:
-        feat (torch.Tensor): 1D feature tensor containing integer categorical values 
-                              in range [0, categ_max].
-        categ_max (int): Maximum categorical value (inclusive). Number of classes = categ_max + 1.
+        feat (torch.Tensor): 1D feature tensor containing integer categorical values in range [categ_min, categ_max].
+        categ_min (int): Minimum categorical value (inclusive). Number of classes = categ_max - categ_min + 1.
+        categ_max (int): Maximum categorical value (inclusive). Number of classes = categ_max - categ_min + 1.
     
     Returns:
-        encoded_feat (torch.Tensor): One-hot encoded tensor of shape (len(feat), categ_max + 1)
+        encoded_feat (torch.Tensor): One-hot encoded tensor of shape (len(feat), categ_max - categ_min + 1)
                                       with dtype float32.
     
     Raises:
-        ValueError: If feat contains values outside [0, categ_max].
+        ValueError: If feat contains values outside [categ_min, categ_max].
         TypeError: If feat is not a torch.Tensor or not 1D.
     
     Developer:
@@ -235,30 +342,39 @@ def one_hot_encode(self, feat, categ_max):
     if feat.dim() != 1:
         raise ValueError(f"Expected 1D tensor, got {feat.dim()}D")
     
-    if categ_max < 0:
-        raise ValueError(f"categ_max must be >= 0, got {categ_max}")
+    if categ_max < categ_min:
+        raise ValueError(f"categ_max must be >= {categ_min}, got {categ_max}")
+
+    if feat.numel() == 0:
+        raise ValueError("Input tensor is empty")
+
+    # Rounding to avoid numerical imprecision issues 
+    feat = torch.round(feat)
     
     # Check if values are within range
-    if feat.min() < 0 or feat.max() > categ_max:
-        raise ValueError(f"feat values must be in [0, {categ_max}]. "
+    if feat.min() < categ_min or feat.max() > categ_max:
+        raise ValueError(f"feat values must be in [{categ_min}, {categ_max}]. "
                          f"Got min={feat.min()}, max={feat.max()}")
     
-    # Number of classes = categ_max + 1
-    num_classes = categ_max + 1
+    # Number of classes = categ_max - categ_min + 1
+    num_classes = categ_max - categ_min + 1
+    
+    # This maps: categ_min → 0, categ_min+1 → 1, ..., categ_max → num_classes-1
+    feat_shifted = feat - categ_min
     
     # Convert to long if needed
-    if feat.dtype not in [torch.long, torch.int64]:
-        feat = feat.int64()
+    if feat_shifted.dtype != torch.long:
+        feat_shifted = feat_shifted.long()
     
-    # Create one-hot encoding
-    encoded_feat = F.one_hot(feat, num_classes=num_classes)
+    # Create one-hot encoding (now values are 0-indexed)
+    encoded_feat = F.one_hot(feat_shifted, num_classes=num_classes)
     
-    # Convert to float32 (default for neural networks)
+    # Convert to float32
     encoded_feat = encoded_feat.float()
     
     return encoded_feat
     
-def normalize(self, feat, mean=None, sigma=None):
+def normalize(feat, mean=None, sigma=None):
     """
     Normalize continuous variables.
     

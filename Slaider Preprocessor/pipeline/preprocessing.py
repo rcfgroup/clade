@@ -422,7 +422,7 @@ def assemble_episodic_data(stays, classif_sys):
         raise TypeError("assemble_episodic_data(): Stays must be pandas DataFrames")
     
     # Check for required columns in stays
-    required_stays_columns = ['hadm_id', 'age', 'mortality', 'deterioration', 'gender', 'race', 'prev_admit']
+    required_stays_columns = ['hadm_id', 'age', 'mortality', 'deterioration', 'gender', 'race', 'prev_admit', 'arrest', 'init_ews']
     missing_stays = [col for col in required_stays_columns if col not in stays.columns]
     if missing_stays:
         raise KeyError(f"assemble_episodic_data(): Missing required columns in stays: {missing_stays}")
@@ -435,10 +435,14 @@ def assemble_episodic_data(stays, classif_sys):
         'Age': stays.age, 
         'Length of Hosp Stay': length_of_hospital_stay,
         'Mortality': stays.mortality,
-        'Deterioration': stays.deterioration
+        'Deterioration': stays.deterioration,
+        'Arrest': stays.arrest,
+        'Init_ews': stays.init_ews
     }
     if 'stay_id' in stays.columns:
         data['Icustay'] = stays.stay_id
+    if 'mortality_post' in stays.columns:
+        data['Mortality_post'] = stays.mortality_post
     if 'los' in stays.columns:
         data['Length of ICU Stay'] = stays.los
     
@@ -454,8 +458,8 @@ def assemble_episodic_data(stays, classif_sys):
         data.update(transform_status(stays.marital_status))
     
     # Initialize missing clinical measurements
-    data['Height'] = np.nan
-    data['Weight'] = np.nan
+    #data['Height'] = np.nan
+    #data['Weight'] = np.nan
     
     # Create DataFrame and set index
     if 'Icustay' in data:
@@ -465,8 +469,8 @@ def assemble_episodic_data(stays, classif_sys):
     
     # Define your desired column order
     desired_order = ['Hospstay', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 
-                    'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 
-                    'Length of ICU Stay', 'Mortality', 'Deterioration']
+                'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 
+                'Length of ICU Stay', 'Mortality', 'Mortality_post', 'Deterioration', 'Arrest', 'Init_ews']
 
     # Filter to only include columns that exist in the DataFrame
     existing_columns = [col for col in desired_order if col in data.columns]

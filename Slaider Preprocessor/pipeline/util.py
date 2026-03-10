@@ -319,7 +319,7 @@ class ClinicalDataStandardizer:
     Developer:
         Samer A. Mohamed.
     """  
-    def __init__(self, config_path, timestep=2.0, impute_strategy='previous',
+    def __init__(self, config_path, timestep=1.0, impute_strategy='previous',
                  start_time='zero'):
         """
         Class constructor: initializes class parameters.
@@ -345,7 +345,6 @@ class ClinicalDataStandardizer:
             self._is_categorical_channel = config['is_categorical_channel']                                     # Flag indicating which variables are categorical vs continuous
             self._possible_values = config['possible_values']                                                   # Possible values for categorical variables (e.g., GCS: [3, 4, ..., 15])
             self._normal_values = config['normal_values']                                                       # Normal/default values for imputation (e.g., normal HR = 72)
-            self._normalization_params = config['normalization_params']                                         # Normalization parameters
             self._id_to_channel = config["id_to_channel"]                                                       # numerical ID to string channels
 
         # Discretization parameters
@@ -460,49 +459,6 @@ class ClinicalDataStandardizer:
             raise ValueError("error from transform(): Impute strategy is invalid")
 
         return X
-
-    def normalize(self, X):
-        """
-        Normalizes data and converts categorical variables into one-hot-encoded form.
-        
-        Args:
-            X (pd.df): Dataframe containing time-series data [[time, val1, val2, ...], ...]
-        
-        Returns:
-            X_encoded (pd.df): Standardized output dataframe
-        """
-
-        # One-hot encoding for categorical variables
-        categorical_headers = []                                                                                # Identify which headers are categorical
-        continuous_headers = []                                                                                 # Identify which headers are continuous
-        for header in X.columns:
-            if header in self._is_categorical_channel:
-                if self._is_categorical_channel[header]:
-                    categorical_headers.append(header)
-                else:
-                    continuous_headers.append(header)
-        
-        # Create base DataFrame
-        if categorical_headers:
-            for header in categorical_headers:
-                # Convert your column to Categorical with ALL possible values
-                X[header] = pd.Categorical(
-                    X[header], 
-                    categories=range(0, len(self._possible_values[header]))                                     # All index values 0 through MAX
-                )
-
-            # Now get_dummies will create all one-hot-encoding columns
-            X_encoded = pd.get_dummies(X, columns=categorical_headers, dtype=int)
-        else:
-            X_encoded = X.copy()  
-
-        # Apply normalization
-        for header in continuous_headers:
-            X_encoded[header] = X_encoded[header].astype(float)
-            X_encoded[header] = (X_encoded[header] - self._normalization_params[header]['mean']) / self._normalization_params[header]['std']
-
-        return X_encoded
-
 
     def print_statistics(self):
         """Print discretization quality statistics"""

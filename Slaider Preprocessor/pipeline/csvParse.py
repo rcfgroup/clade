@@ -639,7 +639,7 @@ def filter_stays_on_age(stays, min_age=16, max_age=120):
     return filtered_stays
 
 
-def add_inhospital_mortality(stays, post_duration):
+def add_inhospital_mortality(stays, post_duration, col_name):
     """
     Identifies patients who died during hospital admission (or shortly after) using multiple death indicators.
     
@@ -653,6 +653,7 @@ def add_inhospital_mortality(stays, post_duration):
             - dod: Date of death (may be null or doesn't exist, depending on the dataset)
             - deathtime: Hospital-recorded death datetime (may be null)
         post_duration (int): Post-discharge mortality window in days
+        col_name (string): Mortality column name
 
     Returns:
         DataFrame: Stays with added mortality_inhospital flag (1=died, 0=survived).
@@ -697,7 +698,7 @@ def add_inhospital_mortality(stays, post_duration):
     
     # Convert boolean results to integer (1 for death, 0 for survival)
     # This format is preferred for machine learning and statistical analysis
-    stays['mortality_inhospital'] = in_hospital_mortality.astype(int)
+    stays[col_name] = in_hospital_mortality.astype(int)
     
     return stays
 
@@ -903,13 +904,13 @@ def filter_diagnoses_on_stays(diagnoses, stays):
 
 def pneumonia_handler_using_admits_with_EWS(stays):
     """
-    Stays filtering function: Filters stays to include only respiratory and adds resipratory deterioration to the df.
+    Stays filtering function: Filters stays to include only respiratory and adds resipratory deterioration & cardiac arrest to the df.
 
     Args:
         stays (DataFrame): Patient stays data containing subject_id and hadm_id columns.
 
     Returns:
-        DataFrame: Filtered stays containing only diagnoses from patients with respiratory conditions, plus deterioration label.
+        DataFrame: Filtered stays containing only diagnoses from patients with respiratory conditions, plus deterioration and cardiac arrest labels.
 
     Developer:
         Samer A. Mohamed.
@@ -952,8 +953,11 @@ def pneumonia_handler_using_admits_with_EWS(stays):
 
     # Deterioration label assigned
     deterioration_mask = (cond1) | (cond2) | (cond3) # Deterioration boolean mask
+    cardiac_mask = cond3                             # Cardiac arrest boolean mask
     filtered_stays['deterioration'] = 0
+    filtered_stays['arrest'] = 0
     filtered_stays.loc[deterioration_mask, 'deterioration'] = 1
+    filtered_stays.loc[cardiac_mask, 'arrest'] = 1
 
     # Data quality checks and logging
     print(f"INFO: Successfully filtered hospital admissions based on particular diagnoses")

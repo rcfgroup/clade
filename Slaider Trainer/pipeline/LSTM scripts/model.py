@@ -14,7 +14,14 @@ This code defines classes for LSTM model training and checkpoint generation for 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader 
+import os  
+import sys  
+
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from util import one_hot_encode, normalize
 
 # ==================== LSTM classes ====================
 
@@ -45,7 +52,7 @@ class LSTM(nn.Module):
             hidden_dim (int): dimension of hidden units.
             batch_first (bool): whether or not you want the batch size to be the first dimension of the tensor.
             dropout (float): dropout magnitude (hyperparameter).
-            layer_num (int): number of LSTM layers.
+            layers_num (int): number of LSTM layers.
             task (str): the prognostic task (e.g., in-hospital-mortality).
     
         Returns:
@@ -144,7 +151,7 @@ class LSTM(nn.Module):
         for layer in range(self.layers_num):
             # Get the full list of temporal outputs (x) and the final output (ht) from k-th layer
             x, (ht, _) = getattr(self, f'layer{layer}')(x) # Output of k-th layer becomes input of (k+1)-th layer
-        feats = ht.squeeze() # Squeeze the first unnecessary dimension (3D to 2D)
+        feats = ht[-1] # Squeeze the first unnecessary dimension (3D to 2D)
 
         # Implement dropout (if present)
         if self.do is not None:
@@ -157,7 +164,7 @@ class LSTM(nn.Module):
         if self.task == 'mortality' or self.task == 'deterioration':
             out = torch.sigmoid(out) # Add sigmoid for mortality probability, but use raw output for regression (i.e., length of stay)
         
-        return out
+        return out, feats
 
 
 class LSTM_Dataset(Dataset):
@@ -326,15 +333,18 @@ def postprocess_features(feat_dict, description):
         feat = feat_dict[key]
         
         if desc['is_categorical']:
-            proc = one_hot_encode(feat, desc['categ_max'])  # (N, C)                                                                       # One-hot encoding 
+            proc = one_hot_encode(feat, desc['categ_min'], desc['categ_max'])  # (N, C)                                                    # One-hot encoding 
         else:
-            proc, _. _ = normalize(feat)[0].unsqueeze(1)  # (N, 1)                                                                         # Normalization
+            norm_feat, _, _ = normalize(feat)
+            proc = norm_feat.unsqueeze(1)                                                                                                  # Normalization
         
         processed_features.append(proc)                                                                                                    # Grouping
 
     postprocessed_tensor = torch.cat(processed_features, dim=1)                                                                            # Concatenate along feature dimension
 
-def train_model(dataset_path, task, feat_description):
+    return postprocessed_tensor
+
+def train_model(dataset_path, task, feat_description, max_seq_length):
     """
     Training function: train model on torch dataset.
 
@@ -342,6 +352,7 @@ def train_model(dataset_path, task, feat_description):
         dataset_path (string): Dataset path.
         task (string): Prognostic task name.
         feat_description (dict): Dictionary containing feature description.
+        max_seq_length (int): Maximum length of LSTM sequence.
 
     Returns:
         model (torch object): Trained model.
@@ -357,20 +368,25 @@ def train_model(dataset_path, task, feat_description):
     dataset_data = torch.load(dataset_path)
     
     # Prepare features (extraction, one-hot encoding, normalization, and grouping)
-    static_features_per_stay_train = postprocess_features(dataset_data['train']['features']['static'], 
+    static_features_per_stay_train = postprocess_features(dataset_data['features']['static'], 
         feat_description['static'])             
-    dynamic_features_per_sample_train = postprocess_features(dataset_data['train']['features']['dynamic'], 
+    dynamic_features_per_sample_train = postprocess_features(dataset_data['features']['dynamic'], 
         feat_description['dynamic'])
-    labels_per_sample_train = dataset_data['train']['labels'][task]
+    if task == 'mortality':
+        key = 'y_m'
+    elif task == 'deterioration':
+        key = 'y_d'
+    elif task == 'los':
+        key = 'y_los'
+    labels_per_sample_train = dataset_data['labels'][key]
     
     # Create dataset objects
     train_dataset = LSTM_Dataset(
-        episode_order_per_sample=dataset_data['train']['episode_order'],
-        dynamic_feats_per_sample=postprocess_features(dataset_data['train']['features']['dynamic']), 
-        static_feats_per_stay=postprocess_features(dataset_data['train']['features']['static'], 
-        feat_description['static']),
-        labels_per_sample=dataset_data['train']['labels'],
-        max_seq_length=dataset_data['max_stay_length']
+        episode_order_per_sample=dataset_data['episode_order'],
+        dynamic_feats_per_sample=dynamic_features_per_sample_train, 
+        static_feats_per_stay=static_features_per_stay_train,
+        labels_per_sample=labels_per_sample_train,
+        max_seq_length=max_seq_length
     )
     
     # Create dataloader
@@ -392,7 +408,7 @@ def train_model(dataset_path, task, feat_description):
         hidden_dim=256,
         batch_first=True,
         num_classes=1,
-        num_layers=3,
+        layers_num=3,
         dropout=0.5,
         task=task
     )
@@ -405,8 +421,8 @@ def train_model(dataset_path, task, feat_description):
         criterion = nn.SmoothL1Loss()
     else:
         # Handle class imbalance
-        pos_weight = (labels_per_sample_train == 0).sum() / (labels_per_sample_train == 1).sum()
-        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(device))
+        pos_weight = ((labels_per_sample_train == 0).sum() / (labels_per_sample_train == 1).sum())
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)  # Pass as tensor, not float
     
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     
@@ -417,13 +433,15 @@ def train_model(dataset_path, task, feat_description):
         for batch in train_loader:
             # Move to device
             sequences = batch['sequences'].to(device)
-            lengths = batch['lengths'].to(device)
+            lengths = batch['lengths']
             labels = batch['labels'].to(device)
             
             # Forward pass
-            outputs = model(sequences, lengths)
+            outputs, _ = model(sequences, lengths)
             
             # Calculate loss
+            if task != 'los':
+                outputs = outputs.squeeze(1)  # (batch_size, 1) → (batch_size,)
             loss = criterion(outputs, labels)
             
             # Backward pass
@@ -438,7 +456,7 @@ def train_model(dataset_path, task, feat_description):
     
     return model
 
-def generate_checkpoint(self, dataset_path, task, feat_description):
+def generate_checkpoint(dataset_path, task, feat_description, max_seq_length):
     """
     Checkpoint generation function.
 
@@ -446,8 +464,10 @@ def generate_checkpoint(self, dataset_path, task, feat_description):
         dataset_path (string): Dataset path.
         task (string): Prognostic task name.
         feat_description (dict): Dictionary containing feature description.
+        max_seq_length (int): Maximum sequence size (maximum stay length in hours).
 
     Returns:
+        N/A.
 
     Raises:
         N/A.
@@ -456,7 +476,7 @@ def generate_checkpoint(self, dataset_path, task, feat_description):
         Samer A. Mohamed.
     """
     # Train model
-    trained_model = self.train_dynamic_model(dataset_path, task, feat_description)
+    trained_model = train_model(dataset_path, task, feat_description, max_seq_length)
     
     # Save model
     torch.save({

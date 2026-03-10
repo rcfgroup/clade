@@ -34,10 +34,6 @@ parser.add_argument('output_path', type=str,
 parser.add_argument('--med_config_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/normalizer_config.json'),
                     help='Json file containing the medical variables and their attributes.')
-# Determine if you wish to save cohort normalization parameters
-parser.add_argument('--make_cohort_config_file', type=str,
-                    default='n',
-                    help='Determine if you wish to save cohort normalization parameters: y or n?')
 # Supply the path to the file which determines the bounds on different variable values
 parser.add_argument('--reference_range_file', type=str,
                     default=os.path.join(os.path.dirname(__file__), '../resources/variable_ranges.csv'),
@@ -51,7 +47,7 @@ Variable Mapping and Processing
 """
 
 # Extract mappings from the variable map file
-var_range = read_variable_ranges(args.reference_range_file)                                                            # Measurement ranges
+var_range = read_variable_ranges(args.reference_range_file)                                                                 # Measurement ranges
 
 """
 Create Output Directory
@@ -87,12 +83,22 @@ admits = filter_hosp_stay_duration(admits, min_duration_hrs=4, max_duration_days
 # Filter admission records based on patient age (>=min age - <=max age)
 admits = filter_stays_on_age(admits)
 
-# Identify patients who died in Hospital and those who did not by assigning another mortality label (true or false)
-admits = add_inhospital_mortality(admits, post_duration=30)
+# Identify patients who died in Hospital or 30-days post-discharge and those who did not by assigning another mortality_post label (true or false)
+admits = add_inhospital_mortality(admits, post_duration=30, col_name='mortality_post')
+
+# Identify patients who died in Hospital only and those who did not by assigning another mortality_inhospital label (true or false)
+admits = add_inhospital_mortality(admits, post_duration=0, col_name='mortality_inhospital')
 
 """
 Read events, add initial EWS to admits and filter out respiratory conditions
 """
+
+# Initialize channel info dictionary
+channel_info = {}
+channel_info_dir = os.path.join(os.path.dirname(__file__), '../../Task Datasets/CAPAI')
+if not os.path.exists(channel_info_dir):
+    # Create the task directory if it doesn't exist yet
+    os.mkdir(channel_info_dir)
 
 # Read events
 events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv', 
@@ -133,22 +139,6 @@ events_SIO2['charttime'] = (
 events = events.sort_values(['hadm_id', 'charttime'])                                                                       # Sort by admission_id and timestamp first
 events_SIO2 = events_SIO2.sort_values(['hadm_id', 'charttime'])                                                             # Sort by admission_id and timestamp first
 
-# Extract initial EWS and add it to admissions
-init_ews_df = (events[events['ews'].notna()]
-               .groupby('hadm_id')
-               .agg(init_ews=('ews', 'first'),
-                    first_timestamp=('charttime', 'first'))
-               .reset_index()).drop('first_timestamp', axis=1)                                                              # Group by admission_id and take the first non-null EWS
-admits = pd.merge(admits, init_ews_df, on='hadm_id', how='inner')                                                           # Merge initial EWS measurements into the original admissions file
-
-# Filter the admissions based on respiratory/pneumonia-related ICD codes and add deterioration label
-admits = pneumonia_handler_using_admits_with_EWS(admits)
-
-# Filter the events based on the filtered admissions
-resp_hosp_admit_ids = admits['hadm_id'].unique()                                                                            # Respiratory admission IDs
-events = events[events['hadm_id'].isin(resp_hosp_admit_ids)]                                                                # Associated respiratory events
-events_SIO2 = events_SIO2[events_SIO2['hadm_id'].isin(resp_hosp_admit_ids)]                                                 # Associated respiratory events
-
 # Apply bounds on variables from events
 with open(args.med_config_file) as f:
     config = json.load(f)
@@ -175,33 +165,41 @@ valid_high = var_range.loc['Oxygen saturation', 'valid_high']
 events_SIO2.loc[events_SIO2['Oxygen saturation'] < valid_low, 'Oxygen saturation'] = valid_low
 events_SIO2.loc[events_SIO2['Oxygen saturation'] > valid_high, 'Oxygen saturation'] = valid_high                            # Values outside valid range → capped at valid boundaries (implausible but kept)
 
+# Extract initial EWS and add it to admissions
+init_ews_df = (events[events['ews'].notna()]
+               .groupby('hadm_id')
+               .agg(init_ews=('ews', 'first'),
+                    first_timestamp=('charttime', 'first'))
+               .reset_index()).drop('first_timestamp', axis=1)                                                              # Group by admission_id and take the first non-null EWS
+init_ews_df['init_ews'] = init_ews_df['init_ews'].astype(int)                                                               # Make sure initial EWS is integer
+admits = pd.merge(admits, init_ews_df, on='hadm_id', how='inner')                                                           # Merge initial EWS measurements into the original admissions file
+
+# Filter the admissions based on respiratory/pneumonia-related ICD codes and add deterioration/cardiac arrest labels
+admits = pneumonia_handler_using_admits_with_EWS(admits)
+
+# Filter the events based on the filtered admissions
+resp_hosp_admit_ids = admits['hadm_id'].unique()                                                                            # Respiratory admission IDs
+events = events[events['hadm_id'].isin(resp_hosp_admit_ids)]                                                                # Associated respiratory events
+events_SIO2 = events_SIO2[events_SIO2['hadm_id'].isin(resp_hosp_admit_ids)]                                                 # Associated respiratory events
+
 # Convert events to time series by dropping duplicates
 events = events.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                               # Handle measurement duplicates by keeping most recent value
 events_SIO2 = events_SIO2.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                     # Handle measurement duplicates by keeping most recent value
 
-# Add pusle pressure to features
+# Add pulse pressure to features
 med_variables = med_variables + ['Pulse blood pressure']
 events['Pulse blood pressure'] = events['Systolic blood pressure'] - events['Diastolic blood pressure'] 
 
-# Extract cohort-specific normalization parameters for continuous medical variables (if specified)
-if args.make_cohort_config_file == 'y':
-    # Calculate cohort continuous variables normalization parameters
-    contVars = [var for var in med_variables if not config["is_categorical_channel"][var]]                                  # Extract continuous variable columns
-    cohort_cont_norm_params = {'mean': events[contVars].mean(),
-            'std': events[contVars].std()}                                                                                    
-    for var in contVars:
-        config["normalization_params"][var]["mean"] = cohort_cont_norm_params["mean"][var]
-        config["normalization_params"][var]["std"] = cohort_cont_norm_params["std"][var]
-
-    # Add O2 saturation separately
-    config["normalization_params"]['Oxygen saturation']["mean"] = events_SIO2['Oxygen saturation'].mean()
-    config["normalization_params"]['Oxygen saturation']["std"] = events_SIO2['Oxygen saturation'].std()
-
-    # Save the new file
-    cohort_config_file = os.path.join(os.path.dirname(__file__), '../resources/capai_normalizer_config.json')
-    os.makedirs(os.path.dirname(cohort_config_file), exist_ok=True)
-    with open(cohort_config_file , "w") as f:
-        json.dump(config, f)
+# Fill the dynamic channels in the channel info dictionary
+for med_var in med_variables:
+    # Check if categorical or not
+    channel_info[med_var] = {'is_categorical': config['is_categorical_channel'][med_var]}
+    if config['is_categorical_channel'][med_var]:
+        # If categorical, place upper and lower bounds on dynamic variable
+        channel_info[med_var]['min'] = int(config['possible_values'][med_var][0])
+        channel_info[med_var]['max'] = int(config['possible_values'][med_var][-1])
+with open(os.path.join(channel_info_dir, 'channel_info.json'), 'w') as f:
+    json.dump(channel_info, f, indent=4)
 
 # Write train/test split to resources
 split_df = temporal_train_test_split(admits)
@@ -227,7 +225,7 @@ for patient_id in tqdm(unique_subjects,
     # Define subject events file path
     events_file_path = os.path.join(subject_dir, 'events.csv')
 
-    # Save episode to csv file in the patient's directory
+    # Merge subject events
     merged_sub_events = pd.merge(
     events[events['subject_id']==patient_id],
     events_SIO2[events_SIO2['subject_id']==patient_id],
@@ -235,6 +233,16 @@ for patient_id in tqdm(unique_subjects,
     how='outer'                               # Outer merge: keep all rows from both
     )
     merged_sub_events = merged_sub_events.sort_values(['charttime'])                                                        # Sort by timestamp again
+
+    # Differentiate categorical from non-categorical variables through data types
+    for vital in config["is_categorical_channel"].keys():
+        if vital in merged_sub_events.columns:
+            if config["is_categorical_channel"][vital]:
+                merged_sub_events[vital] = pd.to_numeric(merged_sub_events[vital], errors='coerce').astype('Int64')
+            else:
+                merged_sub_events[vital] = pd.to_numeric(merged_sub_events[vital], errors='coerce').astype(float)
+
+    # Save episode to csv file in the patient's directory
     merged_sub_events.to_csv(events_file_path, index=False)
 
     # Extract stays related to this subject and arrange them
@@ -242,9 +250,17 @@ for patient_id in tqdm(unique_subjects,
     subject_stays = subject_stays.sort_values(by='admittime')  # Chronological order
 
     # Add the number of previous hospital admissions as a feature
-    hosp_change = (subject_stays['hadm_id'] != subject_stays['hadm_id'].shift()).astype(int)
-    hosp_change.iloc[0] = 0                                                                                                 # Hospital admission change event yields 1 at change index
-    subject_stays['prev_admit'] = np.cumsum(hosp_change!=0)
+    def count_recent_admissions(row, df):
+        # Get admissions before current one
+        previous = df[df['admittime'] < row['admittime']]
+        # Count those within 365 days
+        within_year = previous[previous['admittime'] > (row['admittime'] - pd.Timedelta(days=365))]
+        return np.sqrt(len(within_year))                                                                                    # Square root transformation helps with tailed data
+
+    subject_stays['prev_admit'] = subject_stays.apply(
+        lambda row: count_recent_admissions(row, subject_stays), 
+        axis=1
+    )
 
     # Save to subject's stays.csv file
     output_file = os.path.join(subject_dir, 'stays.csv')

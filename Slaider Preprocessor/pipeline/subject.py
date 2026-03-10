@@ -67,7 +67,7 @@ def read_stays(subject_path):
     if 'mimic' in subject_path.lower():
         required_columns = ['admittime', 'dischtime', 'intime', 'insurance', 'language', 'outtime', 'dod', 'deathtime', 'stay_id', 'age', 'mortality_inhospital', 'gender', 'race', 'prev_admit']
     elif 'capai' in subject_path.lower():
-        required_columns = ['admittime', 'dischtime', 'hadm_id', 'deathtime', 'age', 'mortality_inhospital', 'gender', 'race', 'prev_admit', 'deterioration']
+        required_columns = ['admittime', 'dischtime', 'hadm_id', 'deathtime', 'age', 'mortality_inhospital', 'mortality_post', 'gender', 'race', 'prev_admit', 'deterioration', 'arrest', 'init_ews']
     missing_columns = [col for col in required_columns if col not in stays.columns]
     if missing_columns:
         raise KeyError(f"Missing required columns in stays data: {missing_columns}")
