@@ -62,17 +62,33 @@ except:
 Read and Preprocess Raw Files to produce admits csv file
 """
 
+# Read events and extract actual admission timings from the events file
+events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv', 
+    usecols=['admission_id', 'patient_id', 'timestamp', 'rr', 'bp', 'ews', 'heart_rate', 'temperature'])
+timings = (events
+           .groupby('admission_id')['timestamp']
+           .agg(admittime='min', dischtime='max')
+           .reset_index())
+timings['admittime'] = pd.to_datetime(timings['admittime'].astype(str).str.replace('.0', ''), 
+                                     errors='coerce')
+timings['dischtime'] = pd.to_datetime(timings['dischtime'].astype(str).str.replace('.0', ''), 
+                                     errors='coerce')
+timings = timings[timings['admittime'].notnull() & timings['dischtime'].notnull() & (timings['admittime']<=timings['dischtime'])]
+
 # Read the admissions' table and filter out anomalies
 admits = read_admissions_table(f'{args.capai_path}/20220221_admissions.csv')
+admits = admits.drop(columns=['admittime', 'dischtime'])                                                                    # Delete administrative timing
+admits = (pd.merge(admits, timings, left_on='hadm_id', right_on='admission_id', how='inner')
+          .drop('admission_id', axis=1))                                                                                    # Replace with actual timings
 admits = admits.dropna(subset=['subject_id', 'hadm_id'])                                                                    # Filter out records with missing subject IDs or hospital admission IDs
 admits = admits.drop_duplicates()                                                                                           # Remove exact duplicates (keep one)
 conflicting_admits = admits[admits.duplicated(subset=['hadm_id'], keep=False)]
 admits = admits[~admits['hadm_id'].isin(conflicting_admits['hadm_id'])]                                                     # Remove all rows with conflicting stay_id (same admission id but different data)
 
 # emsa7 el 5ara da b3deen (3shan nsara3 el test bas)
-unique_subjects = admits['subject_id'].unique()
-fast_test_subjects = unique_subjects[0:50]
-admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
+#unique_subjects = admits['subject_id'].unique()
+#fast_test_subjects = unique_subjects[0:50]
+#admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
 
 # Log admission statistics
 print(f"  - Number of original CAP-AI patients: {admits.subject_id.unique().shape[0]}")
@@ -100,9 +116,7 @@ if not os.path.exists(channel_info_dir):
     # Create the task directory if it doesn't exist yet
     os.mkdir(channel_info_dir)
 
-# Read events
-events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv', 
-    usecols=['admission_id', 'patient_id', 'timestamp', 'rr', 'bp', 'ews', 'heart_rate', 'temperature'])
+# Preprocess events
 events_SIO2 = pd.read_csv(f'{args.capai_path}/20220221_oxygen.csv', 
     usecols=['admission_id', 'patient_id', 'timestamp', 'o2_sats'])                                                         # Oxygen saturation file is separate
 events[['Systolic blood pressure', 'Diastolic blood pressure']] = \
@@ -186,8 +200,8 @@ events_SIO2 = events_SIO2[events_SIO2['hadm_id'].isin(resp_hosp_admit_ids)]     
 events = events.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                               # Handle measurement duplicates by keeping most recent value
 events_SIO2 = events_SIO2.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                     # Handle measurement duplicates by keeping most recent value
 
-# Add pulse pressure to features
-med_variables = med_variables + ['Pulse blood pressure']
+# Add pulse pressure and oxygen saturation to features
+med_variables = med_variables + ['Pulse blood pressure'] + ['Oxygen saturation']
 events['Pulse blood pressure'] = events['Systolic blood pressure'] - events['Diastolic blood pressure'] 
 
 # Fill the dynamic channels in the channel info dictionary
@@ -196,8 +210,8 @@ for med_var in med_variables:
     channel_info[med_var] = {'is_categorical': config['is_categorical_channel'][med_var]}
     if config['is_categorical_channel'][med_var]:
         # If categorical, place upper and lower bounds on dynamic variable
-        channel_info[med_var]['min'] = int(config['possible_values'][med_var][0])
-        channel_info[med_var]['max'] = int(config['possible_values'][med_var][-1])
+        channel_info[med_var]['categ_min'] = int(config['possible_values'][med_var][0])
+        channel_info[med_var]['categ_max'] = int(config['possible_values'][med_var][-1])
 with open(os.path.join(channel_info_dir, 'channel_info.json'), 'w') as f:
     json.dump(channel_info, f, indent=4)
 

@@ -344,14 +344,14 @@ def postprocess_features(feat_dict, description):
 
     return postprocessed_tensor
 
-def train_model(dataset_path, task, feat_description, max_seq_length):
+def train_model(dataset_path, task, feat_collection, max_seq_length):
     """
     Training function: train model on torch dataset.
 
     Args:
         dataset_path (string): Dataset path.
         task (string): Prognostic task name.
-        feat_description (dict): Dictionary containing feature description.
+        feat_collection (dict): Dictionary containing feature names and affiliations.
         max_seq_length (int): Maximum length of LSTM sequence.
 
     Returns:
@@ -366,12 +366,26 @@ def train_model(dataset_path, task, feat_description, max_seq_length):
 
     # Load data
     dataset_data = torch.load(dataset_path)
+
+    # Construct feature descriptions
+    dynamic_feat_description = {
+        feature: dataset_data['metadata']['dynamic_features']['info'][feature]
+        for feature in feat_collection['dynamic']
+    }
+    static_feat_description = {key: {} for key in feat_collection['static']}
+    for key_static in feat_collection['static']:
+        if key_static in dataset_data['stats']['categorical static']:
+            static_feat_description[key_static]['is_categorical'] = True
+            static_feat_description[key_static]['categ_min'] = 0
+            static_feat_description[key_static]['categ_max'] = len(dataset_data['stats']['categorical static'][key_static]['count'].keys())-1
+        else:
+            static_feat_description[key_static]['is_categorical'] = False
     
     # Prepare features (extraction, one-hot encoding, normalization, and grouping)
     static_features_per_stay_train = postprocess_features(dataset_data['features']['static'], 
-        feat_description['static'])             
+        static_feat_description)             
     dynamic_features_per_sample_train = postprocess_features(dataset_data['features']['dynamic'], 
-        feat_description['dynamic'])
+        dynamic_feat_description)
     if task == 'mortality':
         key = 'y_m'
     elif task == 'deterioration':
@@ -456,14 +470,14 @@ def train_model(dataset_path, task, feat_description, max_seq_length):
     
     return model
 
-def generate_checkpoint(dataset_path, task, feat_description, max_seq_length):
+def generate_checkpoint(dataset_path, task, feat_collection, max_seq_length):
     """
     Checkpoint generation function.
 
     Args:
         dataset_path (string): Dataset path.
         task (string): Prognostic task name.
-        feat_description (dict): Dictionary containing feature description.
+        feat_collection (dict): Dictionary containing feature collection.
         max_seq_length (int): Maximum sequence size (maximum stay length in hours).
 
     Returns:
@@ -476,7 +490,7 @@ def generate_checkpoint(dataset_path, task, feat_description, max_seq_length):
         Samer A. Mohamed.
     """
     # Train model
-    trained_model = train_model(dataset_path, task, feat_description, max_seq_length)
+    trained_model = train_model(dataset_path, task, feat_collection, max_seq_length)
     
     # Save model
     torch.save({

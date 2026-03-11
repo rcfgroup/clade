@@ -74,10 +74,10 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
             {},
             'labels': 
             {
-                'y_m': [],
-                'y_d': [],
-                'y_los': [],
-                'arrest': []
+                'y_m': [], # Mortality label
+                'y_d': [], # Deterioration label
+                'y_los': [], # Length-of-stay label
+                'arrest': [] # Arrest label
             },
             'stats':
             {}
@@ -191,7 +191,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
 
                 # Read dynamic feature characteristics
                 with open(os.path.join(task_csv_dir, dataset, 'channel_info.json'), 'r') as f:
-                    channel_info = f.read()
+                    channel_info = json.load(f)
 
                 # Initialize metadata with feature information
                 dataset_data['train']['metadata'] = {
@@ -209,13 +209,14 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                         'info': channel_info
                     },
                     'labels': {
-                        'names': ['mortality, deterioration, length-of-stay'],
+                        'names': ['mortality, deterioration, length-of-stay', 'cardiac arrest'],
                         'original_columns': label_cols,
                         'count': len(label_cols),
                         'tasks': {
                             'mortality': mortality_meta,
                             'deterioration': 'Binary classification: patient deterioration (0=stable, 1=deteriorated)',
-                            'los': 'Regression: length of stay in hours'
+                            'los': 'Regression: length of stay in hours',
+                            'cardiac arrest': 'Binary classification: patient cardiac arrest (0=no arrest, 1=arrest)'
                         },
                         'description': 'Labels are flattened 1D tensors (one value per timepoint)'
                     },

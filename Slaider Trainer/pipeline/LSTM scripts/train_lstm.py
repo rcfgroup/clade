@@ -57,11 +57,11 @@ def main():
 
     # Train the model
     # Describe the input to the model
-    """
-    features = ['age', 'gender', 'race', 'prev_admit', 'Respiratory rate', 'Heart Rate', 'Systolic blood pressure', 'Diastolic blood pressure',
-    'Pulse blood pressure', 'Temperature', 'Oxygen saturation']
+    features = {
+        'static': ['age', 'gender', 'race', 'prev_admit'],
+        'dynamic': ['Respiratory rate', 'Heart Rate', 'Systolic blood pressure', 'Diastolic blood pressure', 'Pulse blood pressure', 'Temperature', 'Oxygen saturation']
+    }
     generate_checkpoint(os.path.join(train_output_dir, args.dataset, 'train.pt'), args.task, features, int(args.max_hr))
-    """
 
 if __name__ == '__main__':
     main()
