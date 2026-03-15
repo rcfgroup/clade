@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import json
+from tqdm import tqdm
 
 
 # ==================== POSTPROCESSING ====================
@@ -152,19 +153,22 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
 
         # Loop over episodes
         order_count = 0                                                                                             # Episode order within split
-        for episode in unique_episodes:
+        for episode in tqdm(unique_episodes, desc="Processing episodes"):
             # Vital signs/dynamic features
             if split == 'train' or split == 'val':
                 dynamic_features_df = pd.read_csv(os.path.join(task_csv_dir, dataset, 'train', episode))            # Read episode vital signs raw file
             else:
-                dynamic_features_df = pd.read_csv(os.path.join(task_csv_dir, dataset, 'test', episode))             # Read episode vital signs raw file
-                
+                dynamic_features_df = pd.read_csv(os.path.join(task_csv_dir, dataset, 'test', episode))             # Read episode vital signs raw file   
+            
             # Run only once, since this repeats for each episode
             if split == splits[0] and episode == unique_episodes[0]:
                 # Episode order within split (initialized as empty)
                 dataset_data['train']['episode_order'] = []
                 dataset_data['val']['episode_order'] = []
-                dataset_data['test']['episode_order'] = []       
+                dataset_data['test']['episode_order'] = []
+                dataset_data['train']['episode_id'] = []
+                dataset_data['val']['episode_id'] = []
+                dataset_data['test']['episode_id'] = []       
 
                 # Labels
                 label_cols = ['y_m', 'y_d', 'y_los', 'arrest']                                                      # Include desired tasks/labels that are recognized by the csv file       
@@ -234,6 +238,11 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 dataset_data['val']['metadata'] = dataset_data['train']['metadata'].copy()
                 dataset_data['test']['metadata'] = dataset_data['train']['metadata'].copy()
 
+            # Check dynamic features are all available
+            if dynamic_features_df.isna().any().any():
+                print(f"Warning: Episode {episode} has NaN values, skipping...")
+                continue 
+            
             # Episode dataframes
             merged_static_label_df_episode = list_file[list_file['episode_file']==episode][['timer'] \
                 + static_feature_cols + label_cols]
@@ -280,7 +289,8 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
 
             # Add to dictionary
             for key in static_feature_cols:
-                dataset_data[split]['features']['static'][key].append(torch.tensor(merged[key].values[0],
+                dataset_data[split]['features']['static'][key].append(torch.tensor(pd.to_numeric(merged[key].values[0], 
+                    errors='coerce'),
                     dtype=torch.float32))                                                                           # Separate demographic variables for episode
             for key in label_cols:
                 dataset_data[split]['labels'][key].append(merged[key].values)                                       # Separate labels for episode
@@ -288,6 +298,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 dataset_data[split]['features']['dynamic'][key].append(torch.tensor(merged[key].values,
                     dtype=torch.float32))                                                                           # Separate dynamic variables/vital signs for episode
             dataset_data[split]['episode_order'].extend([order_count] * len(merged))                                # Append episode order
+            dataset_data[split]['episode_id'].extend([episode] * len(merged))                                       # Append episode id
 
             # Increment episode order
             order_count+=1
@@ -306,6 +317,36 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
         # Convert totality of static features to a concatenated 2D tensor (per episode)
         for key in static_feature_cols:
             dataset_data[split]['features']['static'][key] = torch.stack(dataset_data[split]['features']['static'][key], dim=0)
+
+        # Complete dataset metadata information
+        # Dynamic
+        for feature, desc in dataset_data[split]['metadata']['dynamic_features']['info'].items():
+            if not desc['is_categorical']:
+                feat = dataset_data[split]['features']['dynamic'][feature]
+                dataset_data[split]['metadata']['dynamic_features']['info'][feature]['mean'] = torch.mean(feat.float()).item()
+                if feat.numel() > 1:
+                    # Use unbiased estimator (ddof=1) for sample standard deviation
+                    dataset_data[split]['metadata']['dynamic_features']['info'][feature]['sigma'] = torch.std(feat.float(), unbiased=True).item()
+                else:
+                    # For single element, standard deviation is 0
+                    dataset_data[split]['metadata']['dynamic_features']['info'][feature]['sigma'] = 0.0
+        # Static
+        dataset_data[split]['metadata']['static_features']['info'] = {key: {} for key in dataset_data[split]['metadata']['static_features']['names']}
+        for feature in dataset_data[split]['metadata']['static_features']['names']:
+            if feature in dataset_data['train']['stats']['categorical static']:
+                dataset_data[split]['metadata']['static_features']['info'][feature]['is_categorical'] = True
+                dataset_data[split]['metadata']['static_features']['info'][feature]['categ_min'] = 0
+                dataset_data[split]['metadata']['static_features']['info'][feature]['categ_max'] = len(dataset_data['train']['stats']['categorical static'][feature]['count'].keys())-1
+            else:
+                dataset_data[split]['metadata']['static_features']['info'][feature]['is_categorical'] = False
+                feat = dataset_data[split]['features']['static'][feature]
+                dataset_data[split]['metadata']['static_features']['info'][feature]['mean'] = torch.mean(feat.float()).item()
+                if feat.numel() > 1:
+                    # Use unbiased estimator (ddof=1) for sample standard deviation
+                     dataset_data[split]['metadata']['static_features']['info'][feature]['sigma'] = torch.std(feat.float(), unbiased=True).item()
+                else:
+                    # For single element, standard deviation is 0
+                     dataset_data[split]['metadata']['static_features']['info'][feature]['sigma'] = 0.0
 
         if split == 'train' or split == 'val':
             print(f'LOG: {split} split saved to: {os.path.join(save_train_dir, dataset, split + ".pt")}')

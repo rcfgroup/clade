@@ -27,8 +27,7 @@ from util import one_hot_encode, normalize
 
 class LSTM(nn.Module):
     """
-    This class inherits from the original nn.Module class. It is used 
-    to provide methods for LSTM creation, weight initialization and
+    This class inherits from the original nn.Module class. It is used to provide methods for LSTM creation, weight initialization and
     forward propagation.
 
     Attributes:
@@ -72,20 +71,16 @@ class LSTM(nn.Module):
         self.feats_dim = hidden_dim                           # Size of the output features from the LSTM backbone (LSTM final hidden state)
 
         # Create the backbone
-        for layer in range(layers_num):
-            # Loop to create sequence of layers
-            setattr(self, f'layer{layer}', nn.LSTM(
-                input_dim, hidden_dim,
-                batch_first=batch_first,
-                dropout = dropout)
-            )
-            # The input dimension of layer k+1 is the hidden state dimension of layer k
-            input_dim = hidden_dim 
+        self.lstm = nn.LSTM(
+            input_dim, 
+            hidden_dim,
+            num_layers=layers_num,
+            batch_first=batch_first,
+            dropout=dropout if layers_num > 1 else 0  # Only apply dropout if >1 layer
+        )
 
         # Add dropout utility (if dropout parameter > 0.0)
-        self.do = None
-        if dropout > 0.0:
-            self.do = nn.Dropout(dropout) # Dropout
+        self.do = nn.Dropout(dropout) if dropout > 0.0 else None
 
         # Create the feature processing fully connected layer
         self.dense_layer = nn.Linear(hidden_dim, num_classes)
@@ -148,9 +143,7 @@ class LSTM(nn.Module):
         x = torch.nn.utils.rnn.pack_padded_sequence(x, seq_lengths, batch_first=True, enforce_sorted=False)
 
         # Propagate raw features through the LSTM backbone to produce processed features
-        for layer in range(self.layers_num):
-            # Get the full list of temporal outputs (x) and the final output (ht) from k-th layer
-            x, (ht, _) = getattr(self, f'layer{layer}')(x) # Output of k-th layer becomes input of (k+1)-th layer
+        x, (ht, _) = self.lstm(x)  # One call processes all layers
         feats = ht[-1] # Squeeze the first unnecessary dimension (3D to 2D)
 
         # Implement dropout (if present)
@@ -335,7 +328,7 @@ def postprocess_features(feat_dict, description):
         if desc['is_categorical']:
             proc = one_hot_encode(feat, desc['categ_min'], desc['categ_max'])  # (N, C)                                                    # One-hot encoding 
         else:
-            norm_feat, _, _ = normalize(feat)
+            norm_feat, _, _ = normalize(feat, desc['mean'], desc['sigma'])
             proc = norm_feat.unsqueeze(1)                                                                                                  # Normalization
         
         processed_features.append(proc)                                                                                                    # Grouping
@@ -344,12 +337,62 @@ def postprocess_features(feat_dict, description):
 
     return postprocessed_tensor
 
-def train_model(dataset_path, task, feat_collection, max_seq_length):
+def util_dataset_make(task, data, meta):
+    """
+    Utility dataset making function: Create an LSTM utility dataset for training/evaluation.
+
+    Args:
+        task (string): Prognostic task name.
+        data (dict): Torch dataset full preprocessed data.
+        meta (dict): Model metadata.
+
+    Returns:
+        util_dataset (object): LSTM utility dataset for training/evaluation.
+        D_static (int): Dimension of postprocessed static features.
+        D_dyn (int): Dimension of postprocessed dynamic features.
+
+    Raises:
+        N/A.
+
+    Developer:
+        Samer A. Mohamed.
+    """
+
+    # Prepare features (extraction, one-hot encoding, normalization, and grouping)
+    static_features_per_stay_train = postprocess_features(data['features']['static'], 
+        meta['static_feat_description'])             
+    dynamic_features_per_sample_train = postprocess_features(data['features']['dynamic'], 
+        meta['dynamic_feat_description'])
+    if task == 'mortality':
+        key = 'y_m'
+    elif task == 'deterioration':
+        key = 'y_d'
+    elif task == 'los':
+        key = 'y_los'
+    labels_per_sample = data['labels'][key]
+    
+    # Create utility dataset objects fot training or evaluation 
+    util_dataset = LSTM_Dataset(
+        episode_order_per_sample=data['episode_order'],
+        dynamic_feats_per_sample=dynamic_features_per_sample_train, 
+        static_feats_per_stay=static_features_per_stay_train,
+        labels_per_sample=labels_per_sample,
+        max_seq_length=meta['max_seq_length']
+    )
+
+    # Feature dimensions
+    D_static = static_features_per_stay_train.shape[1]
+    D_dyn = dynamic_features_per_sample_train.shape[1]
+
+    return util_dataset, D_static, D_dyn
+
+def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length):
     """
     Training function: train model on torch dataset.
 
     Args:
-        dataset_path (string): Dataset path.
+        train_dataset_path (string): Training dataset path.
+        val_dataset_path (string): Validation dataset path.
         task (string): Prognostic task name.
         feat_collection (dict): Dictionary containing feature names and affiliations.
         max_seq_length (int): Maximum length of LSTM sequence.
@@ -364,46 +407,38 @@ def train_model(dataset_path, task, feat_collection, max_seq_length):
         Samer A. Mohamed.
     """
 
-    # Load data
-    dataset_data = torch.load(dataset_path)
-
-    # Construct feature descriptions
-    dynamic_feat_description = {
-        feature: dataset_data['metadata']['dynamic_features']['info'][feature]
-        for feature in feat_collection['dynamic']
-    }
-    static_feat_description = {key: {} for key in feat_collection['static']}
-    for key_static in feat_collection['static']:
-        if key_static in dataset_data['stats']['categorical static']:
-            static_feat_description[key_static]['is_categorical'] = True
-            static_feat_description[key_static]['categ_min'] = 0
-            static_feat_description[key_static]['categ_max'] = len(dataset_data['stats']['categorical static'][key_static]['count'].keys())-1
-        else:
-            static_feat_description[key_static]['is_categorical'] = False
-    
-    # Prepare features (extraction, one-hot encoding, normalization, and grouping)
-    static_features_per_stay_train = postprocess_features(dataset_data['features']['static'], 
-        static_feat_description)             
-    dynamic_features_per_sample_train = postprocess_features(dataset_data['features']['dynamic'], 
-        dynamic_feat_description)
+    # Task keys
     if task == 'mortality':
         key = 'y_m'
     elif task == 'deterioration':
         key = 'y_d'
     elif task == 'los':
         key = 'y_los'
-    labels_per_sample_train = dataset_data['labels'][key]
+
+    # Load data
+    train_dataset_data = torch.load(train_dataset_path)
+    labels_per_sample_train = train_dataset_data['labels'][key]
+    val_dataset_data = torch.load(val_dataset_path)
+    labels_per_sample_val = val_dataset_data['labels'][key]
+
+    # Construct model metadata
+    model_meta = {
+        'dynamic_feat_description': {
+            feature: train_dataset_data['metadata']['dynamic_features']['info'][feature] for feature in feat_collection['dynamic']
+            }, 
+        'static_feat_description': {
+            feature: train_dataset_data['metadata']['static_features']['info'][feature] for feature in feat_collection['static']
+            },
+        'max_seq_length': max_seq_length,
+        'training_set_metadata': train_dataset_data['metadata'],
+        'training_set_stats': train_dataset_data['stats']
+    }
     
-    # Create dataset objects
-    train_dataset = LSTM_Dataset(
-        episode_order_per_sample=dataset_data['episode_order'],
-        dynamic_feats_per_sample=dynamic_features_per_sample_train, 
-        static_feats_per_stay=static_features_per_stay_train,
-        labels_per_sample=labels_per_sample_train,
-        max_seq_length=max_seq_length
-    )
+    # Extract utility training dataset
+    train_dataset, D_static, D_dyn = util_dataset_make(task, train_dataset_data, model_meta)
+    val_dataset, _, _ = util_dataset_make(task, val_dataset_data, model_meta)
     
-    # Create dataloader
+    # Create training dataloader
     train_loader = DataLoader(
         train_dataset,
         batch_size=64,
@@ -412,11 +447,18 @@ def train_model(dataset_path, task, feat_collection, max_seq_length):
         num_workers=4,
         pin_memory=True
     )
+
+    # Create validation dataloader
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=64,
+        shuffle=False,
+        collate_fn=lstm_collate,
+        num_workers=4,
+        pin_memory=True
+    )
     
     # Initialize model
-    D_static = static_features_per_stay_train.shape[1]
-    D_dyn = dynamic_features_per_sample_train.shape[1]
-    
     model = LSTM(
         input_dim=D_static+D_dyn,
         hidden_dim=256,
@@ -441,9 +483,14 @@ def train_model(dataset_path, task, feat_collection, max_seq_length):
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     
     # Training loop
-    model.train()
+    history = {'train_loss': [], 'val_loss': []}
+    best_val_loss = float('inf')
+    patience = 5
+    patience_counter = 0
     for epoch in range(50):
-        total_loss = 0
+        # Training phase
+        model.train()
+        train_loss = 0
         for batch in train_loader:
             # Move to device
             sequences = batch['sequences'].to(device)
@@ -464,18 +511,58 @@ def train_model(dataset_path, task, feat_collection, max_seq_length):
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             
-            total_loss += loss.item()
-        
-        print(f"Epoch {epoch+1}, Loss: {total_loss/len(train_loader):.4f}")
-    
-    return model
+            train_loss += loss.item()
 
-def generate_checkpoint(dataset_path, task, feat_collection, max_seq_length):
+        avg_train_loss = train_loss / len(train_loader)
+        history['train_loss'].append(avg_train_loss)
+        
+        # Validation phase
+        model.eval()
+        val_loss = 0
+        with torch.no_grad():  # No gradients needed for validation
+            for batch in val_loader:
+                sequences = batch['sequences'].to(device)
+                lengths = batch['lengths']
+                labels = batch['labels'].to(device)
+                
+                outputs, _ = model(sequences, lengths)
+                
+                if task != 'los':
+                    outputs = outputs.squeeze(1)
+                loss = criterion(outputs, labels)
+                val_loss += loss.item()
+        
+        avg_val_loss = val_loss / len(val_loader)
+        history['val_loss'].append(avg_val_loss)
+        
+        print(f"Epoch {epoch+1}: Train Loss = {avg_train_loss:.4f}, Val Loss = {avg_val_loss:.4f}")
+
+        # Early stopping check
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            best_model_state = model.state_dict().copy()  # Copy to memory
+            patience_counter = 0
+        else:
+            patience_counter += 1
+            if patience_counter >= patience:
+                print(f"Early stopping at epoch {epoch+1}")
+                break
+    
+    # Load best state into model before returning
+    if best_model_state is not None:
+        model.load_state_dict(best_model_state)
+
+    model_meta['history'] = history
+    
+    return model, model_meta
+
+def generate_checkpoint(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length):
     """
     Checkpoint generation function.
 
     Args:
-        dataset_path (string): Dataset path.
+        train_dataset_path (string): Training dataset path.
+        val_dataset_path (string): Validation dataset path.
         task (string): Prognostic task name.
         feat_collection (dict): Dictionary containing feature collection.
         max_seq_length (int): Maximum sequence size (maximum stay length in hours).
@@ -490,14 +577,20 @@ def generate_checkpoint(dataset_path, task, feat_collection, max_seq_length):
         Samer A. Mohamed.
     """
     # Train model
-    trained_model = train_model(dataset_path, task, feat_collection, max_seq_length)
+    trained_model, model_metadata = train_model(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length)
+
+    # Create the model directory (if not already there)
+    model_dir = os.path.join(os.path.dirname(__file__), '../../Checkpoints')
+    if not os.path.exists(model_dir):
+        os.makedirs(model_dir, exist_ok=True)
     
     # Save model
     torch.save({
         'model_state_dict': trained_model.state_dict(),
+        'model_metadata': model_metadata,
         'config': {
             'task': task
         }
-    }, f'lstm_{task}.pth')
+    }, os.path.join(model_dir, f'lstm_{task}.pth'))
     
     print("Training completed!")

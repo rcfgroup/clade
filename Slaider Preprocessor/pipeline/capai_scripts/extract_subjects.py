@@ -64,7 +64,7 @@ Read and Preprocess Raw Files to produce admits csv file
 
 # Read events and extract actual admission timings from the events file
 events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv', 
-    usecols=['admission_id', 'patient_id', 'timestamp', 'rr', 'bp', 'ews', 'heart_rate', 'temperature'])
+    usecols=['admission_id', 'patient_id', 'timestamp', 'rr', 'bp', 'ews', 'heart_rate', 'temperature', 'time_since_arrival_in_hosp_mins'])
 timings = (events
            .groupby('admission_id')['timestamp']
            .agg(admittime='min', dischtime='max')
@@ -74,6 +74,12 @@ timings['admittime'] = pd.to_datetime(timings['admittime'].astype(str).str.repla
 timings['dischtime'] = pd.to_datetime(timings['dischtime'].astype(str).str.replace('.0', ''), 
                                      errors='coerce')
 timings = timings[timings['admittime'].notnull() & timings['dischtime'].notnull() & (timings['admittime']<=timings['dischtime'])]
+
+# Get the time between arrival and first measurement
+idx_earliest = events.groupby('admission_id')['timestamp'].idxmin()
+time_since_arrival = events.loc[idx_earliest, ['admission_id', 'time_since_arrival_in_hosp_mins']].reset_index(drop=True)
+time_since_arrival = time_since_arrival.rename(columns={'admission_id': 'hadm_id'})
+events = events.drop('time_since_arrival_in_hosp_mins', axis=1)                                                             # Drop the extra column from events
 
 # Read the admissions' table and filter out anomalies
 admits = read_admissions_table(f'{args.capai_path}/20220221_admissions.csv')
@@ -86,9 +92,9 @@ conflicting_admits = admits[admits.duplicated(subset=['hadm_id'], keep=False)]
 admits = admits[~admits['hadm_id'].isin(conflicting_admits['hadm_id'])]                                                     # Remove all rows with conflicting stay_id (same admission id but different data)
 
 # emsa7 el 5ara da b3deen (3shan nsara3 el test bas)
-#unique_subjects = admits['subject_id'].unique()
-#fast_test_subjects = unique_subjects[0:50]
-#admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
+unique_subjects = admits['subject_id'].unique()
+fast_test_subjects = unique_subjects[0:50]
+admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
 
 # Log admission statistics
 print(f"  - Number of original CAP-AI patients: {admits.subject_id.unique().shape[0]}")
@@ -114,7 +120,7 @@ channel_info = {}
 channel_info_dir = os.path.join(os.path.dirname(__file__), '../../Task Datasets/CAPAI')
 if not os.path.exists(channel_info_dir):
     # Create the task directory if it doesn't exist yet
-    os.mkdir(channel_info_dir)
+    os.makedirs(channel_info_dir, exist_ok=True)
 
 # Preprocess events
 events_SIO2 = pd.read_csv(f'{args.capai_path}/20220221_oxygen.csv', 
@@ -188,6 +194,9 @@ init_ews_df = (events[events['ews'].notna()]
 init_ews_df['init_ews'] = init_ews_df['init_ews'].astype(int)                                                               # Make sure initial EWS is integer
 admits = pd.merge(admits, init_ews_df, on='hadm_id', how='inner')                                                           # Merge initial EWS measurements into the original admissions file
 
+# Add time since arrival till first measurement to admissions
+admits = pd.merge(admits, time_since_arrival, on='hadm_id', how='left')
+
 # Filter the admissions based on respiratory/pneumonia-related ICD codes and add deterioration/cardiac arrest labels
 admits = pneumonia_handler_using_admits_with_EWS(admits)
 
@@ -200,8 +209,8 @@ events_SIO2 = events_SIO2[events_SIO2['hadm_id'].isin(resp_hosp_admit_ids)]     
 events = events.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                               # Handle measurement duplicates by keeping most recent value
 events_SIO2 = events_SIO2.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                     # Handle measurement duplicates by keeping most recent value
 
-# Add pulse pressure and oxygen saturation to features
-med_variables = med_variables + ['Pulse blood pressure'] + ['Oxygen saturation']
+# Add pulse pressure, oxygen saturation and oxygen availability to features
+med_variables = med_variables + ['Pulse blood pressure'] + ['Oxygen saturation'] + ['Oxygen available']
 events['Pulse blood pressure'] = events['Systolic blood pressure'] - events['Diastolic blood pressure'] 
 
 # Fill the dynamic channels in the channel info dictionary
@@ -212,6 +221,10 @@ for med_var in med_variables:
         # If categorical, place upper and lower bounds on dynamic variable
         channel_info[med_var]['categ_min'] = int(config['possible_values'][med_var][0])
         channel_info[med_var]['categ_max'] = int(config['possible_values'][med_var][-1])
+    else:
+        # If continuous, add None for mean and standard deviation of dynamic variable
+        channel_info[med_var]['mean'] = None
+        channel_info[med_var]['sigma'] = None
 with open(os.path.join(channel_info_dir, 'channel_info.json'), 'w') as f:
     json.dump(channel_info, f, indent=4)
 

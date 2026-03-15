@@ -445,6 +445,8 @@ def assemble_episodic_data(stays, classif_sys):
         data['Mortality_post'] = stays.mortality_post
     if 'los' in stays.columns:
         data['Length of ICU Stay'] = stays.los
+    if 'time_since_arrival_in_hosp_mins' in stays.columns:
+        data['Time_till_measure'] = stays.time_since_arrival_in_hosp_mins
     
     # Add transformed demographic features
     data.update(transform_gender(stays.gender))
@@ -470,7 +472,7 @@ def assemble_episodic_data(stays, classif_sys):
     # Define your desired column order
     desired_order = ['Hospstay', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 
                 'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 
-                'Length of ICU Stay', 'Mortality', 'Mortality_post', 'Deterioration', 'Arrest', 'Init_ews']
+                'Length of ICU Stay', 'Mortality', 'Mortality_post', 'Deterioration', 'Arrest', 'Init_ews', 'Time_till_measure']
 
     # Filter to only include columns that exist in the DataFrame
     existing_columns = [col for col in desired_order if col in data.columns]

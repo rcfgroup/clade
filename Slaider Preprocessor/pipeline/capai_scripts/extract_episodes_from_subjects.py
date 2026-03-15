@@ -72,6 +72,10 @@ capai_stats = {
                 'test': {'<65': 0, '65-80': 0, '>80': 0}},
             'mean': {'train': None, 'test': None},
             'sigma': {'train': None, 'test': None}
+        },
+        'time_since_arrival_in_hosp_mins': {
+            'mean': {'train': None, 'test': None},
+            'sigma': {'train': None, 'test': None}
         }
     },
     'outcome': {
@@ -86,6 +90,7 @@ capai_stats = {
 
 # Loop over subject directories
 age_sum = {'train': 0, 'test': 0}; age_sq_sum = {'train': 0, 'test': 0}
+wait_sum = {'train': 0, 'test': 0}; wait_sq_sum = {'train': 0, 'test': 0}
 for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting episode-based files'):
     # Construct the path to the current subject's directory
     dn = os.path.join(args.subjects_root_path, subject_dir)
@@ -138,6 +143,10 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
 
         age_sum[subset]+=float(stays['age'].iloc[-1])
         age_sq_sum[subset]+= float(stays['age'].iloc[-1]) ** 2
+
+        if len(stays['time_since_arrival_in_hosp_mins'].dropna()) > 0:
+            wait_sum[subset]+=float(stays['time_since_arrival_in_hosp_mins'].dropna().iloc[-1])
+            wait_sq_sum[subset]+= float(stays['time_since_arrival_in_hosp_mins'].dropna().iloc[-1]) ** 2
 
         if stays['mortality'].iloc[-1]:
             capai_stats['outcome']['mortality']['count'][subset]+=1  # Mortalities (in-hospital only)
@@ -212,6 +221,12 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
                                                                               'episode{}.csv'.format(i+1)),
                                                                  index_label='Hospstay')
 
+        # Add the oxygen availability label
+        is_empty = episode['Oxygen saturation'].isna().any()
+        episode['Oxygen availability'] = int(~is_empty)
+        if is_empty:
+            episode['Oxygen saturation'] = 0.0
+
         # Save episode to csv file in the patient's directory
         episode.to_csv(os.path.join(args.subjects_root_path, subject_dir, 'episode{}_timeseries.csv'.format(i+1)),
                        index_label='Hours')
@@ -225,11 +240,14 @@ for subset in ['train', 'test']:
 
     if num > 0:
         capai_stats['continuous static']['age']['mean'][subset] = age_sum[subset] / num
+        capai_stats['continuous static']['time_since_arrival_in_hosp_mins']['mean'][subset] = wait_sum[subset] / num
 
     if num > 1:
         capai_stats['continuous static']['age']['sigma'][subset] = math.sqrt((age_sq_sum[subset] - (age_sum[subset] ** 2 / num)) / (num - 1))
+        capai_stats['continuous static']['time_since_arrival_in_hosp_mins']['sigma'][subset] = math.sqrt((wait_sq_sum[subset] - (wait_sum[subset] ** 2 / num)) / (num - 1))
     else:
         capai_stats['continuous static']['age']['sigma'][subset] = 0.0
+        capai_stats['continuous static']['time_since_arrival_in_hosp_mins']['sigma'][subset] = 0.0
 
 # Save dataset statistic to an external file in the Task folder
 stats_dir = os.path.join(os.path.dirname(__file__), '../../Task Datasets/CAPAI')
