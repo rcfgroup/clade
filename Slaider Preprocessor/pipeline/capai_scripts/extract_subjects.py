@@ -92,9 +92,9 @@ conflicting_admits = admits[admits.duplicated(subset=['hadm_id'], keep=False)]
 admits = admits[~admits['hadm_id'].isin(conflicting_admits['hadm_id'])]                                                     # Remove all rows with conflicting stay_id (same admission id but different data)
 
 # emsa7 el 5ara da b3deen (3shan nsara3 el test bas)
-unique_subjects = admits['subject_id'].unique()
-fast_test_subjects = unique_subjects[0:50]
-admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
+#unique_subjects = admits['subject_id'].unique()
+#fast_test_subjects = unique_subjects[0:50]
+#admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
 
 # Log admission statistics
 print(f"  - Number of original CAP-AI patients: {admits.subject_id.unique().shape[0]}")
@@ -282,7 +282,7 @@ for patient_id in tqdm(unique_subjects,
         previous = df[df['admittime'] < row['admittime']]
         # Count those within 365 days
         within_year = previous[previous['admittime'] > (row['admittime'] - pd.Timedelta(days=365))]
-        return np.sqrt(len(within_year))                                                                                    # Square root transformation helps with tailed data
+        return np.log1p(len(within_year))                                                                                    # Square root transformation helps with tailed data
 
     subject_stays['prev_admit'] = subject_stays.apply(
         lambda row: count_recent_admissions(row, subject_stays), 

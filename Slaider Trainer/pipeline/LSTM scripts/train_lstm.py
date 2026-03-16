@@ -31,7 +31,6 @@ def main():
     # Dataset name
     parser.add_argument('dataset', type=str, help="Name of the dataset (e.g., MIMIC4, CAPAI).")
     parser.add_argument('max_hr', type=str, help="Maximum stay length in hours.")
-    parser.add_argument('--task', type=str, help="Training task: mortality, deterioration, and length-of-stay.", default="mortality")
     parser.add_argument('--post', type=str, help="Consider 30-day post-discharge mortality?.", default="y")
 
     args, _ = parser.parse_known_args()
@@ -61,7 +60,7 @@ def main():
         'static': ['age', 'gender', 'race', 'prev_admit'],
         'dynamic': ['Respiratory rate', 'Heart Rate', 'Systolic blood pressure', 'Diastolic blood pressure', 'Pulse blood pressure', 'Temperature', 'Oxygen saturation']
     }
-    generate_checkpoint(os.path.join(train_output_dir, args.dataset, 'train.pt'), os.path.join(train_output_dir, args.dataset, 'val.pt'), args.task, features, int(args.max_hr))
+    generate_checkpoint(os.path.join(train_output_dir, args.dataset, 'train.pt'), os.path.join(train_output_dir, args.dataset, 'val.pt'), features, int(args.max_hr))
 
 if __name__ == '__main__':
     main()
