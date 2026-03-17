@@ -200,6 +200,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 # Initialize metadata with feature information
                 dataset_data['train']['metadata'] = {
                     'dataset_name': dataset,
+                    'post_mortality': post_mortality,
                     'creation_date': pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S'),
                     'static_features': {
                         'names': static_feature_cols,
