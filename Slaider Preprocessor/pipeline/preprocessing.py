@@ -422,7 +422,7 @@ def assemble_episodic_data(stays, classif_sys):
         raise TypeError("assemble_episodic_data(): Stays must be pandas DataFrames")
     
     # Check for required columns in stays
-    required_stays_columns = ['hadm_id', 'age', 'mortality', 'deterioration', 'gender', 'race', 'prev_admit', 'arrest', 'init_ews']
+    required_stays_columns = ['hadm_id', 'subject_id', 'age', 'mortality', 'deterioration', 'gender', 'race', 'prev_admit', 'arrest', 'init_ews']
     missing_stays = [col for col in required_stays_columns if col not in stays.columns]
     if missing_stays:
         raise KeyError(f"assemble_episodic_data(): Missing required columns in stays: {missing_stays}")
@@ -431,6 +431,7 @@ def assemble_episodic_data(stays, classif_sys):
     length_of_hospital_stay = (stays.dischtime - stays.admittime).dt.total_seconds() / (24 * 3600.0)
     data = {
         'Hospstay': stays.hadm_id,
+        'Subject': stays.subject_id,
         'Previous': stays.prev_admit,
         'Age': stays.age, 
         'Length of Hosp Stay': length_of_hospital_stay,
@@ -470,7 +471,7 @@ def assemble_episodic_data(stays, classif_sys):
         data = pd.DataFrame(data).set_index('Hospstay')
     
     # Define your desired column order
-    desired_order = ['Hospstay', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 
+    desired_order = ['Hospstay', 'Subject', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 
                 'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 
                 'Length of ICU Stay', 'Mortality', 'Mortality_post', 'Deterioration', 'Arrest', 'Init_ews', 'Time_till_measure']
 

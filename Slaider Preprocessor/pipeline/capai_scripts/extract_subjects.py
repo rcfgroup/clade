@@ -67,13 +67,11 @@ events = pd.read_csv(f'{args.capai_path}/20220221_eobs.csv',
     usecols=['admission_id', 'patient_id', 'timestamp', 'rr', 'bp', 'ews', 'heart_rate', 'temperature', 'time_since_arrival_in_hosp_mins'])
 timings = (events
            .groupby('admission_id')['timestamp']
-           .agg(admittime='min', dischtime='max')
-           .reset_index())
+           .agg(admittime='min')
+           .reset_index())                                                                                                  # Timings of first measurement per stay (treated as admission time instead of administrative time stamps)
 timings['admittime'] = pd.to_datetime(timings['admittime'].astype(str).str.replace('.0', ''), 
                                      errors='coerce')
-timings['dischtime'] = pd.to_datetime(timings['dischtime'].astype(str).str.replace('.0', ''), 
-                                     errors='coerce')
-timings = timings[timings['admittime'].notnull() & timings['dischtime'].notnull() & (timings['admittime']<=timings['dischtime'])]
+timings = timings[timings['admittime'].notnull()]                                                                           # Eliminate empty timings of first measurements
 
 # Get the time between arrival and first measurement
 idx_earliest = events.groupby('admission_id')['timestamp'].idxmin()
@@ -83,7 +81,7 @@ events = events.drop('time_since_arrival_in_hosp_mins', axis=1)                 
 
 # Read the admissions' table and filter out anomalies
 admits = read_admissions_table(f'{args.capai_path}/20220221_admissions.csv')
-admits = admits.drop(columns=['admittime', 'dischtime'])                                                                    # Delete administrative timing
+admits = admits.drop(columns=['admittime'])                                                                                 # Delete administrative admission timing
 admits = (pd.merge(admits, timings, left_on='hadm_id', right_on='admission_id', how='inner')
           .drop('admission_id', axis=1))                                                                                    # Replace with actual timings
 admits = admits.dropna(subset=['subject_id', 'hadm_id'])                                                                    # Filter out records with missing subject IDs or hospital admission IDs
@@ -93,7 +91,7 @@ admits = admits[~admits['hadm_id'].isin(conflicting_admits['hadm_id'])]         
 
 # emsa7 el 5ara da b3deen (3shan nsara3 el test bas)
 #unique_subjects = admits['subject_id'].unique()
-#fast_test_subjects = unique_subjects[0:50]
+#fast_test_subjects = unique_subjects[0:10]
 #admits = admits[admits['subject_id'].isin(fast_test_subjects)] 
 
 # Log admission statistics
