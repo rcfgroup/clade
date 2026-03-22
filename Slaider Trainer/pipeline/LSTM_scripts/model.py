@@ -153,9 +153,13 @@ class LSTM(nn.Module):
         # The final network output from the FC layer after processed features are further processed into outputs
         out = self.dense_layer(feats)
 
+        # This part is commented because BCElogits loss us used during training
+        # Therefore this part can only be uncommented during inference in Slaider Evaluator
+        """
         # Add non-linear activation (Sigmoid) for classification, otherwise raw output is used for regression
-        if self.task == 'mortality' or self.task == 'deterioration':
-            out = torch.sigmoid(out) # Add sigmoid for mortality probability, but use raw output for regression (i.e., length of stay)
+        #if self.task == 'mortality' or self.task == 'deterioration' or self.task == 'cardiac arrest':
+        #    out = torch.sigmoid(out) # Add sigmoid for mortality probability, but use raw output for regression (i.e., length of stay)
+        """
         
         return out, feats
 
@@ -267,6 +271,11 @@ class LSTM_Dataset(Dataset):
             pad_size = self.max_seq_length - len(sample)
             padding = torch.zeros(pad_size, sample.shape[1], dtype=sample.dtype)
             sample = torch.cat([sample, padding], dim=0)
+        elif original_length > self.max_seq_length:
+            raise ValueError(
+                f"Episode {ep_order} has length {original_length} which exceeds max_seq_length={self.max_seq_length}. "
+                f"Please check your preprocessed dataset or increase max_seq_length."
+            )
         
         return {
             'sequence': sample, 
@@ -507,8 +516,7 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
             outputs, _ = model(sequences, lengths)
             
             # Calculate loss
-            if task != 'los':
-                outputs = outputs.squeeze(1)  # (batch_size, 1) → (batch_size,)
+            outputs = outputs.squeeze(1)  # (batch_size, 1) → (batch_size,)
             loss = criterion(outputs, labels)
             
             # Backward pass
@@ -532,9 +540,8 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
                 labels = batch['labels'].to(device)
                 
                 outputs, _ = model(sequences, lengths)
-                
-                if task != 'los':
-                    outputs = outputs.squeeze(1)
+            
+                outputs = outputs.squeeze(1)
                 loss = criterion(outputs, labels)
                 val_loss += loss.item()
         

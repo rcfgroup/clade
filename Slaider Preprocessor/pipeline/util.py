@@ -440,8 +440,9 @@ class ClinicalDataStandardizer:
         X = X.set_index('Hours').reindex(complete_hours).reset_index()
 
         # Empty bins statistic
-        self._empty_cells_sum += X.isna().sum().sum()                                                           # Increment the number of empty cells
-        self._total_cells_sum += X.size                                                                         # Increment the total number of cells
+        feature_cols_only = X.drop(columns=['Hours'])
+        self._empty_cells_sum += feature_cols_only.isna().sum().sum()                                           # Increment the number of empty cells
+        self._total_cells_sum += feature_cols_only.size                                                         # Increment the total number of cells
 
         # Impute missing values
         if self._impute_strategy == 'previous':

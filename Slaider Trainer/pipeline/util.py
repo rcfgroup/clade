@@ -49,15 +49,14 @@ def extract_split_data(original_dict, split):
     return result
 
 
-def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test_dir, post_mortality):
+def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_mortality):
     """
     Convert all CSV files to PyTorch tensors for training/internal evaluation.
     
     Args:
         dataset (str): {'MIMIC4', 'CAPAI', etc.}
         task_csv_dir (str): Directory from which to retrieve task preprocessed csv files.
-        save_train_dir (str): Directory to which training tensors are saved.
-        save_test_dir (str): Directory to which test tensors are saved.
+        save_post_dir (str): Directory to which post-processed tensors are saved.
         post_mortality (str): Whether to consider 30 days post-discharge period or not.
 
     Returns:
@@ -168,14 +167,17 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 dataset_data['test']['episode_order'] = []
                 dataset_data['train']['episode_id'] = []
                 dataset_data['val']['episode_id'] = []
-                dataset_data['test']['episode_id'] = []       
+                dataset_data['test']['episode_id'] = [] 
+                dataset_data['train']['sub_id'] = []
+                dataset_data['val']['sub_id'] = []
+                dataset_data['test']['sub_id'] = []      
 
                 # Labels
                 label_cols = ['y_m', 'y_d', 'y_los', 'arrest']                                                      # Include desired tasks/labels that are recognized by the csv file       
 
                 # Demographic/static features
                 static_feature_cols = [feat for feat in list_file.columns if feat not in ['episode_file', 
-                    'timer', 'stay_id', 'hadm_id'] + label_cols]                                                    # Include static features that are recognized by the csv file
+                    'timer', 'stay_id', 'hadm_id', 'sub_id'] + label_cols]                                          # Include static features that are recognized by the csv file
                 print(f'LOG: utilizing the following acceptable static features: {static_feature_cols}')
 
                 # Construct static data dictionary
@@ -214,7 +216,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                         'info': channel_info
                     },
                     'labels': {
-                        'names': ['mortality, deterioration, length-of-stay', 'cardiac arrest'],
+                        'names': ['mortality', 'deterioration', 'los', 'cardiac arrest'],
                         'original_columns': label_cols,
                         'count': len(label_cols),
                         'tasks': {
@@ -245,6 +247,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                 continue 
             
             # Episode dataframes
+            subject_id = int(list_file.loc[list_file['episode_file'] == episode, 'sub_id'].iloc[0])
             merged_static_label_df_episode = list_file[list_file['episode_file']==episode][['timer'] \
                 + static_feature_cols + label_cols]
 
@@ -300,6 +303,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                     dtype=torch.float32))                                                                           # Separate dynamic variables/vital signs for episode
             dataset_data[split]['episode_order'].extend([order_count] * len(merged))                                # Append episode order
             dataset_data[split]['episode_id'].extend([episode] * len(merged))                                       # Append episode id
+            dataset_data[split]['sub_id'].extend([subject_id] * len(merged))                                        # Append subject id
 
             # Increment episode order
             order_count+=1
@@ -349,12 +353,8 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_train_dir, save_test
                     # For single element, standard deviation is 0
                      dataset_data[split]['metadata']['static_features']['info'][feature]['sigma'] = 0.0
 
-        if split == 'train' or split == 'val':
-            print(f'LOG: {split} split saved to: {os.path.join(save_train_dir, dataset, split + ".pt")}')
-            torch.save(dataset_data[split], os.path.join(save_train_dir, dataset, split + ".pt"))
-        else:
-            print(f'LOG: {split} split saved to: {os.path.join(save_test_dir, dataset, split + ".pt")}')
-            torch.save(dataset_data[split], os.path.join(save_test_dir, dataset, split + ".pt"))
+        print(f'LOG: {split} split saved to: {os.path.join(save_post_dir, dataset, split + ".pt")}')
+        torch.save(dataset_data[split], os.path.join(save_post_dir, dataset, split + ".pt"))
 
 
 def one_hot_encode(feat, categ_min, categ_max):
@@ -477,3 +477,52 @@ def normalize(feat, mean=None, sigma=None):
         normalized_feat = (feat.float() - mean) / sigma
     
     return normalized_feat, mean, sigma
+
+# ==================== EVALUATION ====================
+
+from LSTM_scripts.model import LSTM
+
+
+def load_model(task, checkpoint_path):
+    """
+    Load the saved pre-trained model.
+    
+    Args:
+        task: (e.g., mortality, deterioration, etc.)
+        checkpoint_path: Path to the .pth file
+    
+    Returns:
+        model: Loaded model in eval mode
+        metadata: Model metadata
+        config: Model config
+    """
+
+    # Load checkpoint
+    checkpoint = torch.load(checkpoint_path, map_location='cpu')
+    
+    # Get model metadata
+    model_metadata = checkpoint['model_metadata']
+    config = checkpoint['config']
+    
+    # Recreate model with same architecture as training
+    if 'lstm' in checkpoint_path:
+        model = LSTM(
+            input_dim=model_metadata['input_dim'],
+            hidden_dim=model_metadata['hidden_dim'],
+            batch_first=model_metadata['batch_first'],
+            num_classes=model_metadata['num_classes'],
+            layers_num=model_metadata['layers_num'],
+            dropout=model_metadata['dropout'],
+            task=task
+        )
+    
+    # Load the state dict
+    model.load_state_dict(checkpoint['model_state_dict'])
+    
+    # Set to evaluation mode
+    model.eval()
+    
+    print(f"Model loaded successfully!")
+    print(f"Task: {config['task']}")
+    
+    return model, model_metadata, config

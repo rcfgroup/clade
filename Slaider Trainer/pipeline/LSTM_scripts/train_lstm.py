@@ -31,7 +31,7 @@ def main():
     # Dataset name
     parser.add_argument('dataset', type=str, help="Name of the dataset (e.g., MIMIC4, CAPAI).")
     parser.add_argument('max_hr', type=str, help="Maximum stay length in hours.")
-    parser.add_argument('--task', type=str, help="Training task: mortality, deterioration, and length-of-stay.", default="mortality")
+    parser.add_argument('--task', type=str, help="Training task: mortality, deterioration, and los.", default="mortality")
     parser.add_argument('--post', type=str, help="Consider 30-day post-discharge mortality?.", default="y")
 
     args, _ = parser.parse_known_args()
@@ -42,18 +42,16 @@ def main():
     gparent_dir = os.path.dirname(parent_dir)
     ggparent_dir = os.path.dirname(gparent_dir)
     input_dir = os.path.join(ggparent_dir, 'Slaider Preprocessor/Task Datasets')
-    train_output_dir = os.path.join(gparent_dir, 'Torch Datasets')
-    test_output_dir = os.path.join(ggparent_dir, 'Slaider Evaluator/Torch Datasets')
+    post_output_dir = os.path.join(gparent_dir, 'Torch Datasets')
 
     # Check if dataset torch conversion is needed
-    if not os.path.exists(os.path.join(train_output_dir, args.dataset)):
+    if not (os.path.exists(os.path.join(post_output_dir, args.dataset, 'train.pt')) and os.path.exists(os.path.join(post_output_dir, args.dataset, 'val.pt'))):
         if not os.path.exists(os.path.join(input_dir, args.dataset)):
             raise FileNotFoundError(f"Input directory not found: {os.path.join(input_dir, args.dataset)}. "
                                     f"Please ensure the preprocessed CSV files exist for dataset '{args.dataset}'.")
         else:
-            os.makedirs(os.path.join(train_output_dir, args.dataset), exist_ok=True)
-            os.makedirs(os.path.join(test_output_dir, args.dataset), exist_ok=True)
-            postprocess_to_torch_format(dataset=args.dataset, task_csv_dir=input_dir, save_train_dir=train_output_dir, save_test_dir=test_output_dir, post_mortality=args.post)
+            os.makedirs(os.path.join(post_output_dir, args.dataset), exist_ok=True)
+            postprocess_to_torch_format(dataset=args.dataset, task_csv_dir=input_dir, save_post_dir=post_output_dir, post_mortality=args.post)
 
     # Train the model
     # Describe the input to the model
@@ -61,7 +59,7 @@ def main():
         'static': ['age', 'gender', 'race', 'prev_admit'],
         'dynamic': ['Respiratory rate', 'Heart Rate', 'Systolic blood pressure', 'Diastolic blood pressure', 'Pulse blood pressure', 'Temperature', 'Oxygen saturation']
     }
-    generate_checkpoint(os.path.join(train_output_dir, args.dataset, 'train.pt'), os.path.join(train_output_dir, args.dataset, 'val.pt'), args.task, features, int(args.max_hr))
+    generate_checkpoint(os.path.join(post_output_dir, args.dataset, 'train.pt'), os.path.join(post_output_dir, args.dataset, 'val.pt'), args.task, features, int(args.max_hr))
 
 if __name__ == '__main__':
     main()
