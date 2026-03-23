@@ -122,7 +122,7 @@ if not os.path.exists(channel_info_dir):
 
 # Preprocess events
 events_SIO2 = pd.read_csv(f'{args.capai_path}/20220221_oxygen.csv', 
-    usecols=['admission_id', 'patient_id', 'timestamp', 'o2_sats'])                                                         # Oxygen saturation file is separate
+    usecols=['admission_id', 'patient_id', 'timestamp', 'o2_sats', 'oxygen_device'])                                        # Oxygen saturation file is separate
 events[['Systolic blood pressure', 'Diastolic blood pressure']] = \
     events['bp'].str.split('/', expand=True)                                                                                # Separate blood pressure into systolic and diastolic
 events = events.drop('bp', axis=1)                                                                                          # Drop the original blood pressure record (not needed)
@@ -134,7 +134,8 @@ mappings = {'admission_id': 'hadm_id',
     'rr': 'Respiratory rate',
     'heart_rate': 'Heart Rate',
     'temperature': 'Temperature', 
-    'o2_sats': 'Oxygen saturation'}
+    'o2_sats': 'Oxygen saturation',
+    'oxygen_device': 'Oxygen supplement'}
 events = events.rename(columns=mappings)                                                                                    # Map column names to standard names
 events_SIO2 = events_SIO2.rename(columns=mappings)                                                                          # Map column names to standard names
 
@@ -182,6 +183,9 @@ valid_low = var_range.loc['Oxygen saturation', 'valid_low']
 valid_high = var_range.loc['Oxygen saturation', 'valid_high']
 events_SIO2.loc[events_SIO2['Oxygen saturation'] < valid_low, 'Oxygen saturation'] = valid_low
 events_SIO2.loc[events_SIO2['Oxygen saturation'] > valid_high, 'Oxygen saturation'] = valid_high                            # Values outside valid range → capped at valid boundaries (implausible but kept)
+events_SIO2['Oxygen supplement'] = events_SIO2['Oxygen supplement'].apply(
+    lambda x: np.nan if pd.isna(x) else (0 if 'air' in str(x).lower() else 1)
+).astype(float)                                                                                                             # Convert oxygen supplement to binary values instead of text
 
 # Extract initial EWS and add it to admissions
 init_ews_df = (events[events['ews'].notna()]
@@ -208,7 +212,7 @@ events = events.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')   
 events_SIO2 = events_SIO2.drop_duplicates(subset=['charttime', 'hadm_id'], keep='last')                                     # Handle measurement duplicates by keeping most recent value
 
 # Add pulse pressure, oxygen saturation and oxygen availability to features
-med_variables = med_variables + ['Pulse blood pressure'] + ['Oxygen saturation'] + ['Oxygen available']
+med_variables = med_variables + ['Pulse blood pressure'] + ['Oxygen saturation'] + ['Oxygen available'] + ['Oxygen supplement']
 events['Pulse blood pressure'] = events['Systolic blood pressure'] - events['Diastolic blood pressure'] 
 
 # Fill the dynamic channels in the channel info dictionary

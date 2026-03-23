@@ -23,7 +23,7 @@ from pipeline.subject import read_stays, read_events, get_events_for_stay,\
     add_hours_elapsed_to_events
 from pipeline.subject import get_first_valid_from_timeseries
 from pipeline.preprocessing import assemble_episodic_data, get_race_codes
-from pipeline.util import ClinicalDataStandardizer
+from pipeline.util import ClinicalDataStandardizer, compute_consciousness_from_news2
 import numpy as np
 import pandas as pd
 import json
@@ -223,9 +223,14 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
 
         # Add the oxygen availability label
         is_empty = episode['Oxygen saturation'].isna().any()
-        episode['Oxygen availability'] = int(~is_empty)
+        #episode['Oxygen availability'] = int(~is_empty)
         if is_empty:
-            episode['Oxygen saturation'] = 0.0
+            print(f'Episode {stay_id} does not have any Oxygen data')
+            #episode['Oxygen saturation'] = 0.0
+
+        # Add the consciousness feature
+        episode['Consciousness'] = compute_consciousness_from_news2(episode)
+        episode['Consciousness'] = episode['Consciousness'].bfill().ffill()
 
         # Save episode to csv file in the patient's directory
         episode.to_csv(os.path.join(args.subjects_root_path, subject_dir, 'episode{}_timeseries.csv'.format(i+1)),

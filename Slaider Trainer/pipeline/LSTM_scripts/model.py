@@ -495,7 +495,7 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
         pos_weight = ((labels_per_sample_train == 0).sum() / (labels_per_sample_train == 1).sum())
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)  # Pass as tensor, not float
     
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=0.001)
     
     # Training loop
     history = {'train_loss': [], 'val_loss': []}

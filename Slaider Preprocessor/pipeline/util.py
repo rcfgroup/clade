@@ -481,3 +481,128 @@ class ClinicalDataStandardizer:
             print(f"\taverage measurements per non-empty cell = {avg_measurements:.2f}")
         else:
             print(f"\taverage measurements per bin = N/A (no non-empty cells)")
+
+def compute_consciousness_from_news2(df, ews_col='ews', oxygen_supplement_col='Oxygen supplement'):
+    """
+    Compute Consciousness (Alert = 1, Not Alert = 0) from NEWS2 components and total EWS.
+    
+    Args:
+        df: DataFrame containing NEWS2 component columns and total EWS
+        ews_col: Name of the total NEWS2 score column (default: 'ews')
+        oxygen_supplement_col: Name of oxygen supplement column (0 = room air, 1 = on oxygen)
+    
+    Returns:
+        Series with consciousness values (1 = Alert, 0 = Not Alert, NaN = cannot compute)
+    """
+    
+    # Define scoring functions for each parameter
+    def get_respiratory_score(rr):
+        if pd.isna(rr):
+            return np.nan
+        if rr <= 8:
+            return 3
+        elif 9 <= rr <= 11:
+            return 1
+        elif 12 <= rr <= 20:
+            return 0
+        elif 21 <= rr <= 24:
+            return 2
+        else:  # >=25
+            return 3
+    
+    def get_oxygen_saturation_score(spo2):
+        if pd.isna(spo2):
+            return np.nan
+        # Scale 1 (for most patients)
+        if spo2 <= 91:
+            return 3
+        elif 92 <= spo2 <= 93:
+            return 2
+        elif 94 <= spo2 <= 95:
+            return 1
+        else:  # >=96
+            return 0
+    
+    def get_systolic_bp_score(sbp):
+        if pd.isna(sbp):
+            return np.nan
+        if sbp <= 90:
+            return 3
+        elif 91 <= sbp <= 100:
+            return 2
+        elif 101 <= sbp <= 110:
+            return 1
+        elif 111 <= sbp <= 219:
+            return 0
+        else:  # >=220
+            return 2
+    
+    def get_pulse_score(hr):
+        if pd.isna(hr):
+            return np.nan
+        if hr <= 40:
+            return 3
+        elif 41 <= hr <= 50:
+            return 1
+        elif 51 <= hr <= 90:
+            return 0
+        elif 91 <= hr <= 110:
+            return 1
+        elif 111 <= hr <= 130:
+            return 2
+        else:  # >=131
+            return 3
+    
+    def get_temperature_score(temp):
+        if pd.isna(temp):
+            return np.nan
+        if temp <= 35.0:
+            return 3
+        elif 35.1 <= temp <= 36.0:
+            return 1
+        elif 36.1 <= temp <= 38.0:
+            return 0
+        elif 38.1 <= temp <= 39.0:
+            return 1
+        else:  # >=39.1
+            return 2
+    
+    def get_oxygen_supplement_score(oxy):
+        if pd.isna(oxy):
+            return np.nan
+        return 2 if oxy == 1 else 0
+    
+    # Calculate component scores
+    df = df.copy()
+    
+    # Assume column names match your data
+    # Adjust these column names to match your actual column names
+    resp_score = df['Respiratory rate'].apply(get_respiratory_score)
+    spo2_score = df['Oxygen saturation'].apply(get_oxygen_saturation_score)
+    sbp_score = df['Systolic blood pressure'].apply(get_systolic_bp_score)
+    pulse_score = df['Heart Rate'].apply(get_pulse_score)
+    temp_score = df['Temperature'].apply(get_temperature_score)
+    oxygen_score = df[oxygen_supplement_col].apply(get_oxygen_supplement_score)
+    
+    # Sum the component scores (excluding consciousness)
+    component_sum = (resp_score + spo2_score + sbp_score + 
+                     pulse_score + temp_score + oxygen_score)
+    
+    # Get total EWS
+    total_ews = df[ews_col]
+    
+    # Solve for consciousness score
+    consciousness_score = total_ews - component_sum
+    
+    # Convert to binary: 1 = Alert (score 0), 0 = Not Alert (score 3)
+    # Only assign where consciousness_score is 0 or 3 and no NaN in components
+    valid_mask = consciousness_score.isin([0, 3]) & component_sum.notna() & total_ews.notna()
+    
+    consciousness = pd.Series(np.nan, index=df.index)
+    consciousness.loc[valid_mask & (consciousness_score == 0)] = 1  # Alert
+    consciousness.loc[valid_mask & (consciousness_score == 3)] = 0  # Not Alert
+    
+    # Optional: Warn about invalid calculations
+    invalid = ~valid_mask & component_sum.notna() & total_ews.notna()
+    
+    return consciousness

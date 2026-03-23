@@ -13,6 +13,7 @@
     "Mean blood pressure",
     "Oxygen saturation",
     "Oxygen available",
+    "Oxygen supplement",
     "Pulse blood pressure",
     "Respiratory rate",
     "Systolic blood pressure",
@@ -35,6 +36,7 @@
     "Mean blood pressure": false,
     "Oxygen saturation": false,
     "Oxygen available": true,
+    "Oxygen supplement": true,
     "Pulse blood pressure": false,
     "Respiratory rate": false,
     "Systolic blood pressure": false,
@@ -126,6 +128,10 @@
       "0",
       "1"
     ],
+    "Oxygen supplement": [
+      "0",
+      "1"
+    ],
     "Pulse blood pressure": [
 
     ],
@@ -182,6 +188,7 @@
     "Mean blood pressure": "90.0",
     "Oxygen saturation": "96.0",
     "Oxygen available": "1",
+    "Oxygen supplement": "0",
     "Pulse blood pressure": "45.0",
     "Respiratory rate": "18",
     "Systolic blood pressure": "120.0",

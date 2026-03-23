@@ -40,6 +40,8 @@ Mean corpuscular hemoglobin,,,,,,
 Mean corpuscular hemoglobin concentration,,,,,,
 Mean corpuscular volume,,,,,,
 Oxygen saturation,,0,0,98,100,150
+Oxygen available,,0,0,1,1,1
+Oxygen supplement,,0,0,0,1,1
 Monocytes,,,,,,
 Neutrophils,,,,,,
 Partial pressure of carbon dioxide,,0,0,40,200,220
