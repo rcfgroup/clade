@@ -17,7 +17,7 @@ import os
 import sys  
 import torch
 import argparse  
-from util import load_model, postprocess_to_torch_format  
+from util import load_model, postprocess_to_torch_format, keep_count_paths, add_counts
 
 def main():
     """
@@ -42,6 +42,7 @@ def main():
     except IndexError:
         print(f"No .pth file found containing '{args.model}' and '{args.task}' in {args.checkpoint_dir}")
         exit(1)  
+        
     model, model_metadata, config = load_model(task=args.task, checkpoint_path=model_path) 
     is_internal = model_metadata['training_set_metadata']['dataset_name'] == args.dataset                                                                                               # Determine if internal or external dataset
     files_to_evaluate = ['test.pt'] if is_internal else ['train.pt', 'val.pt', 'test.pt']
@@ -75,17 +76,44 @@ def main():
             post_mortality=model_metadata['training_set_metadata']['post_mortality']
             )
 
-    # Evaluate on dataset splits one by one (test split only in case of internal dataset)
+    # ================= Cluster Creation ==================
+
+    # Initialize the cluster
+    if args.task == 'mortality':
+        task_key = 'y_m'
+    elif args.task == 'deterioration':
+        task_key = 'y_d'
+    elif args.task == 'los':
+        task_key = 'y_los'
+
+    cluster = {
+        'features': {
+            'static': {},
+            'dynamic': {}
+        },
+        'labels': {},
+        'episode_id': [],
+        'sub_id': []
+    }
+
+    episode_order_increment = 0
+
     for file in files_to_evaluate:
+
         # Load the torch dataset
         eval_dataset = torch.load(os.path.join(args.post_dataset_dir, args.dataset, file))
 
         # Compatibility checks
         # Label compatibility check
-        if args.task not in eval_dataset['metadata']['labels']['names']:
+        if (args.task not in eval_dataset['metadata']['labels']['names']) and ('mortality' not in eval_dataset['metadata']['labels']['names']):
             raise ValueError(
-                f"Task label '{args.task}' not found in dataset labels. "
+                f"Task label '{args.task}' and/or mortality not found in dataset labels. "
                 f"Available labels: {eval_dataset['metadata']['labels']['names']}"
+            )
+
+        if ('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) and args.task == 'deterioration':
+            raise ValueError(
+                f"Cardiac arrest label must be present in case of deterioration assessment."
             )
 
         # Mortality definition compatibility check
@@ -118,8 +146,149 @@ def main():
                 f"Dataset features: {dataset_features}"
             )
 
-        # Execute evaluation here
-        # (your evaluation code)
+        # Sampling time compatibility check
+        model_sample_time = model_metadata['training_set_metadata']['sample_time']
+        dataset_sample_time = eval_dataset['metadata']['sample_time']
 
+        if model_sample_time != dataset_sample_time:
+            raise ValueError(
+                f"Sampling time mismatch: Model uses sample time={model_sample_time} hours, "
+                f"Dataset uses sample time={dataset_sample_time} hours. "
+                f"Reprocess the dataset or retrain the model with correct sampling time."
+            )
+
+        # Update cluster statistics
+        if 'stats' not in cluster.keys():
+            cluster['stats'] = keep_count_paths(eval_dataset['stats'])  # Copy statistics from first file
+        else:
+            cluster['stats'] = add_counts(original=eval_dataset['stats'], reduced=cluster['stats'])  # Add statistics from later files
+
+        # Append static features
+        for feature in eval_dataset['features']['static'].keys():
+            if feature not in cluster['features']['static'].keys():
+                cluster['features']['static'][feature] = eval_dataset['features']['static'][feature]
+            else:
+                cluster['features']['static'][feature] = torch.cat([cluster['features']['static'][feature], eval_dataset['features']['static'][feature]])
+        
+        # Append dynamic features
+        for feature in eval_dataset['features']['dynamic'].keys():
+            if feature not in cluster['features']['dynamic'].keys():
+                cluster['features']['dynamic'][feature] = eval_dataset['features']['dynamic'][feature]
+            else:
+                cluster['features']['dynamic'][feature] = torch.cat([cluster['features']['dynamic'][feature], eval_dataset['features']['dynamic'][feature]])
+
+        # Append labels
+        for label_key in eval_dataset['labels'].keys():
+            if label_key not in cluster['labels'].keys():
+                cluster['labels'][label_key] = eval_dataset['labels'][label_key]
+            else:
+                cluster['labels'][label_key] = torch.cat([cluster['labels'][label_key], eval_dataset['labels'][label_key]])
+        
+        # Append episode and subject IDs
+        cluster['episode_id'].extend(eval_dataset['episode_id'])
+        cluster['sub_id'].extend(eval_dataset['sub_id'])
+        
+        # Append episode order (while maintaining the right corresponding increment per split)
+        if 'episode_order' not in cluster.keys():
+            cluster['episode_order'] = eval_dataset['episode_order']
+        else:
+            cluster['episode_order'] = torch.cat([cluster['episode_order'], eval_dataset['episode_order'] + episode_order_increment])
+        
+        episode_order_increment+=cluster['episode_order'][-1]
+
+    # =============== Execute evaluation here ==================
+    # ============== Overal Cluster Evaluation =================
+
+    # Sample size check
+    if cluster['stats']['outcome']['subjects']['count'] < 4000 or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < 200):
+        print('Error: the cluster is not large enough to produce statistically reliable results.')
+        sys.exit(1)
+
+    # Initial EWS existence check
+    if 'init_ews' not in cluster['features']['static'].keys():
+        print('Error: the cluster does not contain initial EWS recorded for stays. Analysis not possible..')
+        sys.exit(1)
+
+    # EWS existence check
+    if 'ews' not in cluster['features']['dynamic'].keys():
+        print('Error: the cluster does not contain EWS recorded for stays. Analysis not possible..')
+        sys.exit(1)
+
+    # Output generation
+
+    # Discrimination
+    cluster['importance'] = torch.zeros(len(cluster['episode_order']))
+    unique_episodes_num = len(torch.unique(cluster['episode_order']))
+    order = 0
+    
+    # Loop through episodes
+    while order < unique_episodes_num:
+        # Stay boolean indexing
+        bool_idx = cluster['episode_order'] == order
+
+        # Stays with heterogeneous outcomes are split in two
+        unique_stay_labels = torch.unique(cluster['labels'][task_key][bool_idx])
+
+        if (0 in unique_stay_labels and 1 in unique_stay_labels):
+            # Split heterogeneous stays by splitting different outcomes into separate sub-stays
+            zeros_mask = (bool_idx) & (cluster['labels'][task_key] == 0)  # For hybrid-outcome stays, zeros are found last in stay labels
+            zeros_locs = torch.where(zeros_mask)[0]  # Get the indices where ground truth outcome is zero
+            
+            if len(zeros_locs) > 0:
+                # Get the first zero location
+                first_zero_idx = zeros_locs[0].item()
+
+                # Update from that index onward
+                cluster['episode_order'][first_zero_idx:] = cluster['episode_order'][first_zero_idx:] + 1
+                unique_episodes_num+=1
+
+                # Replicate the static features (since static features are on a per-stay basis, unlike other keys which are on a per-sample basis)
+                for feat in cluster['features']['static'].keys():
+                    before = cluster['features']['static'][feat][:order]
+                    after = cluster['features']['static'][feat][order:]
+                    new_value = cluster['features']['static'][feat][order]
+                    cluster['features']['static'][feat] = torch.cat([before, new_value, after])
+
+        # Weighting scheme
+        bool_idx = cluster['episode_order'] == order  # Recalculate bool_idx in case splitting took place
+
+        stay_bins_num = (bool_idx).sum().item()
+        stay_mortality_outcome = round(cluster['labels']['y_m'][bool_idx][-1]) == 1.0  # Mortality (bool)
+        stay_deterioration_outcome = round(cluster['labels']['y_d'][bool_idx][0]) == 1.0  # Deterioration (bool)
+        stay_cardiac_arrest = round(cluster['labels']['arrest'][bool_idx][0]) == 1.0  # Cardiac arrest (bool)
+
+        if args.task == 'mortality':
+            # Identify weighting scheme based on outcome and initial EWS
+            if (cluster['features']['static']['init_ews'][order] >=7) or (stay_bins_num * model_sample_time < 24.0):
+                # Equal weighting in case of short stays or high initial warning score
+                cluster['importance'][bool_idx] = 1.0 / stay_bins_num
+            else:
+                # Compute critical timings
+                if stay_mortality_outcome:
+                    b1 = int(stay_bins_num - round(24.0/model_sample_time)) # critical bin index #1
+                    b2 = int(stay_bins_num - round(6.0/model_sample_time) - 1) # critical bin index #2
+                else:
+                    b1 = max(1, int(stay_bins_num - round(72.0/model_sample_time)))
+                    b2 = int(stay_bins_num - round(12.0/model_sample_time) - 1)
+        elif args.task == 'deterioration':
+            # Identify weighting scheme based on outcome and EWS
+            if (not stay_deterioration_outcome) or ((stay_bins_num * model_sample_time < 24.0) and (stay_deterioration_outcome)):
+                # Equal weighting in case no deterioration occurs, whether initial vital signs are good or bad (no status change)
+                # Also, equal weightinh in case of deterioration due to rapid death
+                cluster['importance'][bool_idx] = 1.0 / (bool_idx).sum().item()
+            else:
+                # Compute critical timings
+                # b1 is the index of the bin having the first reporting of a relatively high EWS
+                b1 = torch.nonzero(cluster['features']['dynamic']['ews'][bool_idx] >= 5)[0].item()
+                if len(b1)<1:
+                    b1 = 1  # If no HIGH EWS reported during stay, consider the first bin as the start of the critical period
+                if (stay_cardiac_arrest) and (not stay_mortality_outcome):
+                    b2 = int(stay_bins_num - 1)
+                else:
+                    b2 = int(stay_bins_num - round(6.0/model_sample_time) - 1)
+
+        # Increment order
+        order+=1
+            
 if __name__ == '__main__':
     main()

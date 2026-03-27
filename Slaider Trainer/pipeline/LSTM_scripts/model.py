@@ -596,6 +596,9 @@ def generate_checkpoint(train_dataset_path, val_dataset_path, task, feat_collect
     model_dir = os.path.join(os.path.dirname(__file__), '../../Checkpoints')
     if not os.path.exists(model_dir):
         os.makedirs(model_dir, exist_ok=True)
+
+    # Add threshold to model metadata (needs update)
+    model_metadata['tau'] = 0.5
     
     # Save model
     torch.save({

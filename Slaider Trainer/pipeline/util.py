@@ -234,7 +234,8 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
                         },
                         'labels': 'Dictionary of 1D tensors, total length = sum of all episode_lengths',
                         'metadata': 'This dictionary with dataset information'
-                    }
+                    },
+                    'sample_time': float(list_file[list_file['episode_file'] == episode]['timer'].sort_values().diff()[0])
                 }
                 
                 # Copy metadata to other splits
@@ -363,7 +364,8 @@ def one_hot_encode(feat, categ_min, categ_max):
     
     Args:
         feat (torch.Tensor): 1D feature tensor containing integer categorical values in range [categ_min, categ_max].
-        categ_min (int): Minimum categorical value (inclusive). Number of classes = categ_max - categ_min + 1.
+        categ_min (int): Minimum categorical value (inclusive). Number of classes = categ_
+        # Adjust mortality definitionmax - categ_min + 1.
         categ_max (int): Maximum categorical value (inclusive). Number of classes = categ_max - categ_min + 1.
     
     Returns:
@@ -495,6 +497,9 @@ def load_model(task, checkpoint_path):
         model: Loaded model in eval mode
         metadata: Model metadata
         config: Model config
+
+    Developer:
+        Samer A. Mohamed
     """
 
     # Load checkpoint
@@ -526,3 +531,77 @@ def load_model(task, checkpoint_path):
     print(f"Task: {config['task']}")
     
     return model, model_metadata, config
+
+def keep_count_paths(data):
+    """
+    Recursively keep only paths that contain a 'count' key.
+    Returns a new dictionary with the same nested structure for paths that have 'count'.
+
+    Args:
+        data (dict): Dictionary containing dataset statistics.
+    
+    Returns:
+        result (dict): Reduced dictionary containing counts only.
+
+    Developer:
+        Samer A. Mohamed
+    """
+    if isinstance(data, dict):
+        result = {}
+        for key, value in data.items():
+            # If this key is 'count', keep it (as is)
+            if key == 'count':
+                return {key: value}
+            
+            # Otherwise, recursively process the value
+            processed = keep_count_paths(value)
+            if processed is not None:
+                result[key] = processed
+        
+        return result if result else None
+    else:
+        # Non-dict values without 'count' are discarded
+        return None
+
+def add_counts(original, reduced):
+    """
+    Recursively add count values from original dictionary to reduced dictionary.
+    
+    Args:
+        original: Full original dictionary with count values
+        reduced: Reduced dictionary with existing count values
+    
+    Returns:
+        Dictionary with counts incremented by original values
+
+    Developer:
+        Samer A. Mohamed
+    """
+    if not isinstance(reduced, dict):
+        return reduced
+    
+    result = {}
+    
+    for key, value in reduced.items():
+        if key == 'count':
+            # Add the count value from original
+            orig_count = original.get(key, 0)
+            if isinstance(value, dict) and isinstance(orig_count, dict):
+                # Both are dictionaries - add recursively
+                result[key] = add_counts(orig_count, value)
+            elif isinstance(value, (int, float)) and isinstance(orig_count, (int, float)):
+                # Both are numbers - add them
+                result[key] = value + orig_count
+            else:
+                # Fallback: keep reduced value
+                result[key] = value
+        elif isinstance(value, dict):
+            # Recursively process nested structures
+            if key in original and isinstance(original[key], dict):
+                result[key] = add_counts(original[key], value)
+            else:
+                result[key] = value
+        else:
+            result[key] = value
+    
+    return result
