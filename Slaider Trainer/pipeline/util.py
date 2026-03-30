@@ -18,7 +18,9 @@ import torch
 import torch.nn.functional as F
 import json
 from tqdm import tqdm
-
+import numpy as np
+from sklearn.metrics import roc_curve
+from tqdm import tqdm
 
 # ==================== POSTPROCESSING ====================
 
@@ -257,6 +259,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
                 right_on='timer', how='inner').reset_index(drop=True)
 
             # Relabeling to keep a realistic display of risks
+            """
             if (merged['y_m'].iloc[0] == 0) and (merged['init_ews'].iloc[0] >= 7):
                 # High initial risk, then survival: consider mortality initially then recovery 
                 stable = merged['ews'] < 7
@@ -273,6 +276,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
                 if stab_idx is not None:
                     # Switch labels after stabilisation
                     merged.loc[merged.index > stab_idx, 'y_m'] = 0
+            """
             if (merged['y_m'].iloc[0] == 0) and (merged['arrest'].iloc[0] == 1):
                 # Cardiac arrest happened, then survival: consider deterioration initially then stability
                 stable = merged['ews'] < 5
@@ -480,10 +484,30 @@ def normalize(feat, mean=None, sigma=None):
     
     return normalized_feat, mean, sigma
 
+def find_optimal_tau(y_true, y_probs):
+    """
+    Compute optimal threshold (tau) using Youden Index.
+    
+    Args:
+        y_true (np.array): ground truth labels (0/1)
+        y_probs (np.array): predicted probabilities
+    
+    Returns:
+        tau (float): optimal threshold
+        youden_max (float): max Youden index
+    """
+    fpr, tpr, thresholds = roc_curve(y_true, y_probs)
+    
+    youden = tpr - fpr
+    idx = np.argmax(youden)
+    
+    tau = thresholds[idx]
+    return tau, youden[idx]
+
 # ==================== EVALUATION ====================
 
-from LSTM_scripts.model import LSTM
-
+from LSTM_scripts.model import LSTM, lstm_postprocess_features, LSTM_Dataset, lstm_collate
+from torch.utils.data import Dataset, DataLoader 
 
 def load_model(task, checkpoint_path):
     """
@@ -531,6 +555,131 @@ def load_model(task, checkpoint_path):
     print(f"Task: {config['task']}")
     
     return model, model_metadata, config
+
+def generate_predictions(cluster, model_name, model, model_metadata, config, device='cuda' if torch.cuda.is_available() else 'cpu'):
+    """
+    Generate predictions for all samples in the cluster using a trained model.
+    
+    Args:
+        cluster (dict): Dictionary containing features, episode_order, etc.
+        model_name (str): Name of the model as a string
+        model (nn.Module): Trained model
+        model_metadata (dict): Model metadata containing feature descriptions and other info
+        config (dict): Model configuration file
+        device (str): Device to run inference on
+    
+    Returns:
+        predictions (torch.Tensor): Model outputs (probabilities for classification, values for regression)
+        features (torch.Tensor): Processed features from LSTM backbone
+
+    Developer:
+        Samer A. Mohamed
+    """
+
+    model.eval()
+    model = model.to(device)
+    
+    # Get max sequence length from model metadata
+    max_seq_length = model_metadata['max_seq_length']
+
+    # Map task to label key
+    if config['task'] == 'mortality':
+        label_key = 'y_m'
+    elif config['task'] == 'deterioration':
+        label_key = 'y_d'
+    elif config['task'] == 'los':
+        label_key = 'y_los'
+    else:
+        raise ValueError(f"Unknown task: {config['task']}")
+    
+    # Prepare feature descriptions for postprocessing
+    static_feat_desc = model_metadata['static_feat_description']
+    dynamic_feat_desc = model_metadata['dynamic_feat_description']
+    
+    # Extract features from cluster
+    static_features_dict = {}
+    dynamic_features_dict = {}
+    
+    for feat_name in static_feat_desc.keys():
+        static_features_dict[feat_name] = cluster['features']['static'][feat_name]
+    
+    for feat_name in dynamic_feat_desc.keys():
+        dynamic_features_dict[feat_name] = cluster['features']['dynamic'][feat_name]
+    
+    # Create feature dictionaries in the same format as training data
+    feature_dict = {
+        'static': static_features_dict,
+        'dynamic': dynamic_features_dict
+    }
+    
+    # Postprocess features using the same function as training
+    if 'lstm' in model_name:
+        static_features = lstm_postprocess_features(
+            feature_dict['static'], 
+            static_feat_desc
+        )  # [num_episodes, D_static]
+        
+        dynamic_features = lstm_postprocess_features(
+            feature_dict['dynamic'], 
+            dynamic_feat_desc
+        )  # [num_samples, D_dynamic]
+
+        # Get labels from cluster (store for later verification)
+        original_labels = cluster['labels'][label_key]  # [num_samples]
+
+        # Create LSTM_Dataset (reusing existing class!)
+        inference_dataset = LSTM_Dataset(
+            episode_order_per_sample=cluster['episode_order'],
+            dynamic_feats_per_sample=dynamic_features,
+            static_feats_per_stay=static_features,
+            labels_per_sample=original_labels,  # Using actual labels from cluster
+            max_seq_length=max_seq_length,
+            mode='per_sample'
+        )
+
+        # Create DataLoader with existing collate function
+        inference_loader = DataLoader(
+            inference_dataset,
+            batch_size=64,
+            shuffle=False,  # CRITICAL: Must be False to preserve order
+            collate_fn=lstm_collate,
+            num_workers=4,
+            pin_memory=True
+        )
+    
+    # Run inference
+    all_outputs = []
+    all_features = []
+    all_labels = []
+    
+    with torch.no_grad():
+        for batch in inference_loader:
+            sequences = batch['sequences'].to(device)
+            lengths = batch['lengths']
+            
+            outputs, feats = model(sequences, lengths)
+            
+            all_outputs.append(outputs.cpu())
+            all_features.append(feats.cpu())
+            all_labels.append(batch['labels'])
+
+    # Concatenate all batches
+    predictions = torch.cat(all_outputs, dim=0).squeeze(1)  # [num_samples]
+    features_out = torch.cat(all_features, dim=0)  # [num_samples, hidden_dim]
+    dataset_labels = torch.cat(all_labels, dim=0)  # [num_samples]
+    
+    # Verify that dataset labels match original labels (sanity check)
+    if not torch.allclose(dataset_labels, original_labels):
+        print("Warning: Labels from dataset differ from original cluster labels")
+    
+    # For classification tasks, apply sigmoid to get probabilities
+    if config['task'] != 'los':
+        probabilities = torch.sigmoid(predictions)
+        return probabilities, features_out
+    
+    # For regression (LOS), return raw predictions
+    return predictions, features_out
+
 
 def keep_count_paths(data):
     """
@@ -605,3 +754,392 @@ def add_counts(original, reduced):
             result[key] = value
     
     return result
+
+# ================= DISCRIMINATION METRICS ====================
+
+def soft_threshold_weight(predictions, threshold=0.5, steepness=20):
+    """
+    Convert predictions to weights using a sigmoid function.
+    Values near threshold get partial credit.
+    
+    Args:
+        predictions: array of predictions (0-1)
+        threshold: clinical threshold (e.g., 0.5)
+        steepness: controls how sharp the transition is (higher = sharper)
+    """
+    # Sigmoid centered at threshold
+    weights = 1 / (1 + np.exp(-steepness * (predictions - threshold)))
+    return weights
+
+# ==================== CALIBRATION METRICS ====================
+
+import torch
+from sklearn.isotonic import IsotonicRegression
+from scipy.stats import chi2
+from scipy.special import expit  # sigmoid function
+import warnings
+from sklearn.calibration import calibration_curve
+
+def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_width'):
+    """
+    Compute calibration metrics including ECE, MCE, ACE, and reliability curve data.
+    
+    Args:
+        predictions (np.ndarray): Predicted probabilities (0-1)
+        labels (np.ndarray): Binary ground truth (0/1)
+        n_bins (int): Number of bins for calibration estimation
+        method (str): 'equal_width' (probability bins) or 'equal_frequency' (sample count bins)
+    
+    Returns:
+        dict: Calibration metrics and reliability curve data
+    """
+    # Convert to numpy arrays if needed
+    if torch.is_tensor(predictions):
+        predictions = predictions.numpy()
+    if torch.is_tensor(labels):
+        labels = labels.numpy()
+    
+    # Sort predictions and corresponding labels
+    order = np.argsort(predictions)
+    predictions_sorted = predictions[order]
+    labels_sorted = labels[order]
+    
+    # Create bins based on method
+    if method == 'equal_frequency':
+        # Adaptive binning: equal number of samples per bin
+        bin_edges = np.percentile(predictions, np.linspace(0, 100, n_bins + 1))
+        bin_edges[0] = -np.inf
+        bin_edges[-1] = np.inf
+    else:
+        # Equal width bins in probability space
+        bin_edges = np.linspace(0, 1, n_bins + 1)
+    
+    # Initialize arrays
+    bin_indices = np.digitize(predictions, bin_edges) - 1
+    bin_indices = np.clip(bin_indices, 0, n_bins - 1)
+    
+    # Compute calibration per bin
+    bin_stats = []
+    for i in range(n_bins):
+        mask = bin_indices == i
+        if mask.sum() == 0:
+            bin_stats.append({
+                'n_samples': 0,
+                'pred_mean': 0,
+                'true_mean': 0,
+                'lower': 0,
+                'upper': 0
+            })
+            continue
+        
+        pred_bin = predictions[mask]
+        label_bin = labels[mask]
+        n = len(pred_bin)
+        pred_mean = pred_bin.mean()
+        true_mean = label_bin.mean()
+        
+        # Binomial confidence interval (Wilson score)
+        z = 1.96  # 95% confidence
+        p_hat = true_mean
+        if n > 0:
+            lower = (p_hat + z*z/(2*n) - z * np.sqrt((p_hat*(1-p_hat) + z*z/(4*n))/n)) / (1 + z*z/n)
+            upper = (p_hat + z*z/(2*n) + z * np.sqrt((p_hat*(1-p_hat) + z*z/(4*n))/n)) / (1 + z*z/n)
+        else:
+            lower, upper = 0, 0
+        
+        bin_stats.append({
+            'n_samples': n,
+            'pred_mean': pred_mean,
+            'true_mean': true_mean,
+            'lower': lower,
+            'upper': upper
+        })
+    
+    # Compute calibration errors
+    bin_pred_means = np.array([b['pred_mean'] for b in bin_stats])
+    bin_true_means = np.array([b['true_mean'] for b in bin_stats])
+    bin_weights = np.array([b['n_samples'] for b in bin_stats]) / len(predictions)
+    
+    # ECE: Expected Calibration Error (weighted average)
+    ece = np.sum(bin_weights * np.abs(bin_pred_means - bin_true_means))
+    
+    # MCE: Maximum Calibration Error (worst-case)
+    mce = np.max(np.abs(bin_pred_means - bin_true_means))
+    
+    # ACE: Adaptive Calibration Error (bin-weighted with sample size adjustment)
+    ace = np.sqrt(np.sum(bin_weights * (bin_pred_means - bin_true_means)**2))
+    
+    # Brier Score
+    brier = np.mean((predictions - labels) ** 2)
+    
+    # Calibration slope and intercept (calibration-in-the-large)
+    import statsmodels.api as sm
+    logit_preds = np.log(predictions / (1 - predictions + 1e-10))  # logit transform
+    logit_preds = np.clip(logit_preds, -10, 10)  # Avoid infinities
+    
+    # Fit logistic regression
+    X = sm.add_constant(logit_preds)
+    model = sm.Logit(labels, X).fit(disp=0)
+    
+    calibration_slope = model.params[1]
+    calibration_intercept = model.params[0]
+    calibration_slope_pvalue = model.pvalues[1]
+    calibration_intercept_pvalue = model.pvalues[0]
+    
+    # Hosmer-Lemeshow test
+    n_groups = 10
+    order = np.argsort(predictions)
+    labels_sorted = labels[order]
+    predictions_sorted = predictions[order]
+    
+    group_size = len(predictions) // n_groups
+    observed = []
+    expected = []
+    for i in range(n_groups):
+        start = i * group_size
+        end = (i + 1) * group_size if i < n_groups - 1 else len(predictions)
+        group_labels = labels_sorted[start:end]
+        group_preds = predictions_sorted[start:end]
+        
+        observed.append(np.sum(group_labels))
+        expected.append(np.sum(group_preds))
+    
+    observed = np.array(observed)
+    expected = np.array(expected)
+    hl_stat = np.sum((observed - expected)**2 / (expected * (1 - expected / group_size)))
+    hl_pvalue = 1 - chi2.cdf(hl_stat, n_groups - 2)
+    
+    # Spiegelhalter's z-test
+    # Z = (sum((p_i - y_i) * (1 - 2p_i))) / sqrt(sum(p_i * (1 - p_i) * (1 - 2p_i)^2))
+    p = predictions
+    y = labels
+    numerator = np.sum((p - y) * (1 - 2 * p))
+    denominator = np.sqrt(np.sum(p * (1 - p) * (1 - 2 * p)**2))
+    spiegelhalter_z = numerator / denominator
+    spiegelhalter_pvalue = 2 * (1 - 0.5 * (1 + np.abs(spiegelhalter_z)))  # two-tailed
+    
+    return {
+        'ece': ece,
+        'mce': mce,
+        'ace': ace,
+        'brier': brier,
+        'calibration_slope': calibration_slope,
+        'calibration_intercept': calibration_intercept,
+        'calibration_slope_pvalue': calibration_slope_pvalue,
+        'calibration_intercept_pvalue': calibration_intercept_pvalue,
+        'hosmer_lemeshow_statistic': hl_stat,
+        'hosmer_lemeshow_pvalue': hl_pvalue,
+        'spiegelhalter_z': spiegelhalter_z,
+        'spiegelhalter_pvalue': spiegelhalter_pvalue,
+        'reliability_data': bin_stats,
+        'n_bins': n_bins
+    }
+
+
+def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=1000, n_bins=10, random_seed=42):
+    """
+    Bootstrap calibration metrics at the patient level to account for within-patient correlation.
+    
+    Args:
+        predictions (np.ndarray): Predicted probabilities per sample
+        patient_ids (np.ndarray): Patient IDs for each sample (same length as predictions)
+        labels (np.ndarray): Ground truth labels per sample
+        n_bootstrap (int): Number of bootstrap resamples
+        n_bins (int): Number of bins for calibration estimation
+        random_seed (int): Seed for reproducibility
+    
+    Returns:
+        dict: Bootstrap statistics with confidence intervals
+    """
+    np.random.seed(random_seed)
+    
+    # Get unique patient IDs
+    unique_patients = np.unique(patient_ids)
+    n_patients = len(unique_patients)
+    
+    # Store bootstrap results
+    bootstrap_results = {
+        'ece': [], 'mce': [], 'ace': [], 'brier': [],
+        'calibration_slope': [], 'calibration_intercept': [],
+        'hl_statistic': [], 'hl_pvalue': [],
+        'spiegelhalter_z': [], 'spiegelhalter_pvalue': []
+    }
+    
+    for i in tqdm(range(n_bootstrap), desc="Bootstrapping"):
+        # Resample patients with replacement
+        bootstrap_patients = np.random.choice(unique_patients, size=n_patients, replace=True)
+        
+        # Collect all samples from resampled patients
+        bootstrap_preds = []
+        bootstrap_labels = []
+        
+        for patient in bootstrap_patients:
+            patient_mask = patient_ids == patient
+            bootstrap_preds.extend(predictions[patient_mask])
+            bootstrap_labels.extend(labels[patient_mask])
+        
+        bootstrap_preds = np.array(bootstrap_preds)
+        bootstrap_labels = np.array(bootstrap_labels)
+        
+        # Skip if too few samples for calibration
+        if len(bootstrap_preds) < 100:
+            continue
+        
+        # Compute metrics on bootstrap sample
+        try:
+            metrics = compute_calibration_metrics(bootstrap_preds, bootstrap_labels, n_bins=n_bins)
+            bootstrap_results['ece'].append(metrics['ece'])
+            bootstrap_results['mce'].append(metrics['mce'])
+            bootstrap_results['ace'].append(metrics['ace'])
+            bootstrap_results['brier'].append(metrics['brier'])
+            bootstrap_results['calibration_slope'].append(metrics['calibration_slope'])
+            bootstrap_results['calibration_intercept'].append(metrics['calibration_intercept'])
+            bootstrap_results['hl_statistic'].append(metrics['hosmer_lemeshow_statistic'])
+            bootstrap_results['hl_pvalue'].append(metrics['hosmer_lemeshow_pvalue'])
+            bootstrap_results['spiegelhalter_z'].append(metrics['spiegelhalter_z'])
+            bootstrap_results['spiegelhalter_pvalue'].append(metrics['spiegelhalter_pvalue'])
+        except Exception as e:
+            continue
+    
+    # Compute confidence intervals (2.5th and 97.5th percentiles)
+    ci_lower = {k: np.percentile(v, 2.5) for k, v in bootstrap_results.items() if v}
+    ci_upper = {k: np.percentile(v, 97.5) for k, v in bootstrap_results.items() if v}
+    ci_median = {k: np.median(v) for k, v in bootstrap_results.items() if v}
+    ci_std = {k: np.std(v) for k, v in bootstrap_results.items() if v}
+    
+    return {
+        'point_estimates': compute_calibration_metrics(predictions, labels, n_bins=n_bins),
+        'bootstrap': {
+            'ece': {'mean': np.mean(bootstrap_results['ece']), 'std': np.std(bootstrap_results['ece']),
+                    'ci_lower': ci_lower['ece'], 'ci_upper': ci_upper['ece']},
+            'mce': {'mean': np.mean(bootstrap_results['mce']), 'std': np.std(bootstrap_results['mce']),
+                    'ci_lower': ci_lower['mce'], 'ci_upper': ci_upper['mce']},
+            'ace': {'mean': np.mean(bootstrap_results['ace']), 'std': np.std(bootstrap_results['ace']),
+                    'ci_lower': ci_lower['ace'], 'ci_upper': ci_upper['ace']},
+            'brier': {'mean': np.mean(bootstrap_results['brier']), 'std': np.std(bootstrap_results['brier']),
+                      'ci_lower': ci_lower['brier'], 'ci_upper': ci_upper['brier']},
+            'calibration_slope': {'mean': np.mean(bootstrap_results['calibration_slope']), 
+                                  'std': np.std(bootstrap_results['calibration_slope']),
+                                  'ci_lower': ci_lower['calibration_slope'], 
+                                  'ci_upper': ci_upper['calibration_slope']},
+            'calibration_intercept': {'mean': np.mean(bootstrap_results['calibration_intercept']),
+                                      'std': np.std(bootstrap_results['calibration_intercept']),
+                                      'ci_lower': ci_lower['calibration_intercept'],
+                                      'ci_upper': ci_upper['calibration_intercept']},
+            'n_bootstrap_success': len(bootstrap_results['ece'])
+        },
+        'n_patients': n_patients,
+        'n_samples': len(predictions)
+    }
+
+
+def plot_calibration_curve(metrics, save_path=None):
+    """
+    Create reliability diagram with confidence bands.
+    
+    Args:
+        metrics: Output from compute_calibration_metrics or bootstrap_calibration_metrics
+        save_path: Optional path to save the figure
+    """
+    import matplotlib.pyplot as plt
+    
+    reliability_data = metrics['reliability_data'] if 'reliability_data' in metrics else metrics['point_estimates']['reliability_data']
+    
+    bin_pred_means = [b['pred_mean'] for b in reliability_data]
+    bin_true_means = [b['true_mean'] for b in reliability_data]
+    bin_lower = [b['lower'] for b in reliability_data]
+    bin_upper = [b['upper'] for b in reliability_data]
+    
+    plt.figure(figsize=(8, 8))
+    
+    # Perfect calibration line
+    plt.plot([0, 1], [0, 1], 'k--', label='Perfect calibration')
+    
+    # Reliability curve with confidence bands
+    plt.fill_between(bin_pred_means, bin_lower, bin_upper, alpha=0.3, color='gray', label='95% CI')
+    plt.plot(bin_pred_means, bin_true_means, 'b-o', markersize=6, linewidth=2, label='Model')
+    
+    # Histogram of predictions (on top)
+    ax2 = plt.gca().twinx()
+    ax2.hist(bin_pred_means, bins=20, alpha=0.3, color='gray', weights=bin_pred_means, label='Distribution')
+    ax2.set_ylabel('Sample density', color='gray')
+    
+    plt.xlabel('Mean predicted probability')
+    plt.ylabel('Observed proportion')
+    plt.title('Reliability Diagram')
+    plt.legend(loc='best')
+    plt.grid(True, alpha=0.3)
+    
+    if save_path:
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+    plt.show()
+
+
+def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000):
+    """
+    Main calibration evaluation function integrated with your cluster structure.
+    
+    Args:
+        labels: Your cluster's ground truth labels
+        predictions: Per-sample predictions from your model (cluster['output'])
+        patient_ids: Patient IDs for bootstrapping (cluster['sub_id'])
+        n_bootstrap: Number of bootstrap resamples
+    
+    Returns:
+        dict: Complete calibration results
+    """
+    # Extract labels
+    labels = labels.numpy()
+    
+    # Convert predictions to numpy if needed
+    if torch.is_tensor(predictions):
+        predictions = predictions.numpy()
+    
+    # Get patient IDs for bootstrapping (if not provided, use index as proxy)
+    if patient_ids is None:
+        patient_ids = np.arange(len(predictions))
+        print("Warning: No patient IDs provided. Using per-sample bootstrapping (may overestimate confidence).")
+    else:
+        if torch.is_tensor(patient_ids):
+            patient_ids = patient_ids.numpy()
+    
+    # Compute calibration metrics with bootstrapping
+    calibration_results = bootstrap_calibration_metrics(
+        predictions, patient_ids, labels, 
+        n_bootstrap=n_bootstrap, n_bins=10
+    )
+    
+    # Print summary
+    print("\n" + "="*60)
+    print("CALIBRATION EVALUATION")
+    print("="*60)
+    print(f"Patients: {calibration_results['n_patients']:,}")
+    print(f"Samples: {calibration_results['n_samples']:,}")
+    print()
+    print("BRIER SCORE")
+    print(f"  Point estimate: {calibration_results['point_estimates']['brier']:.4f}")
+    print(f"  Bootstrap: {calibration_results['bootstrap']['brier']['mean']:.4f} "
+          f"(95% CI: {calibration_results['bootstrap']['brier']['ci_lower']:.4f}–{calibration_results['bootstrap']['brier']['ci_upper']:.4f})")
+    print()
+    print("CALIBRATION ERRORS")
+    print(f"  ECE: {calibration_results['point_estimates']['ece']:.4f} "
+          f"(95% CI: {calibration_results['bootstrap']['ece']['ci_lower']:.4f}–{calibration_results['bootstrap']['ece']['ci_upper']:.4f})")
+    print(f"  MCE: {calibration_results['point_estimates']['mce']:.4f} "
+          f"(95% CI: {calibration_results['bootstrap']['mce']['ci_lower']:.4f}–{calibration_results['bootstrap']['mce']['ci_upper']:.4f})")
+    print(f"  ACE: {calibration_results['point_estimates']['ace']:.4f} "
+          f"(95% CI: {calibration_results['bootstrap']['ace']['ci_lower']:.4f}–{calibration_results['bootstrap']['ace']['ci_upper']:.4f})")
+    print()
+    print("CALIBRATION-IN-THE-LARGE")
+    print(f"  Slope: {calibration_results['point_estimates']['calibration_slope']:.3f} "
+          f"(p={calibration_results['point_estimates']['calibration_slope_pvalue']:.4f})")
+    print(f"  Intercept: {calibration_results['point_estimates']['calibration_intercept']:.3f} "
+          f"(p={calibration_results['point_estimates']['calibration_intercept_pvalue']:.4f})")
+    print()
+    print("GOODNESS-OF-FIT TESTS")
+    print(f"  Hosmer-Lemeshow: χ²={calibration_results['point_estimates']['hosmer_lemeshow_statistic']:.2f}, "
+          f"p={calibration_results['point_estimates']['hosmer_lemeshow_pvalue']:.4f}")
+    print(f"  Spiegelhalter: z={calibration_results['point_estimates']['spiegelhalter_z']:.3f}, "
+          f"p={calibration_results['point_estimates']['spiegelhalter_pvalue']:.4f}")
+    print("="*60)
+    
+    return calibration_results

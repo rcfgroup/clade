@@ -17,11 +17,14 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader 
 import os  
 import sys  
+import copy
+from sklearn.metrics import confusion_matrix
+import random
 
 # Add parent directory to path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from util import one_hot_encode, normalize
+from util import one_hot_encode, normalize, find_optimal_tau
 
 # ==================== LSTM classes ====================
 
@@ -177,11 +180,12 @@ class LSTM_Dataset(Dataset):
         labels_per_sample (torch.Tensor): 1D tensor of size (no. of time samples, ).
         max_seq_length (int): Maximum temporal sequence size for the LSTM.
         episode_starts (torch.Tensor): Pre-computed episode start indices for O(1) lookup
+        mode (str): Dataset construction mode.
 
     Developer:
         Samer A. Mohamed.
     """
-    def __init__(self, episode_order_per_sample, dynamic_feats_per_sample, static_feats_per_stay, labels_per_sample, max_seq_length):
+    def __init__(self, episode_order_per_sample, dynamic_feats_per_sample, static_feats_per_stay, labels_per_sample, max_seq_length, mode='per_sample'):
         """
         Initialize dataset function: initializes the dataset that the model is going to use.
     
@@ -191,6 +195,7 @@ class LSTM_Dataset(Dataset):
             static_feats_per_stay (torch.Tensor): 2D float tensor of size (no. of episodes, no. of static features)
             labels_per_sample (torch.Tensor): 1D float tensor of size (no. of time samples, ).
             max_seq_length (int): Maximum temporal sequence size for the LSTM.
+            mode (str): Dataset construction mode.
     
         Returns:
             N/A.
@@ -207,6 +212,7 @@ class LSTM_Dataset(Dataset):
         self.labels_per_sample = labels_per_sample
         self.max_seq_length = max_seq_length
         self.episode_starts = self._compute_episode_starts()
+        self.mode = mode
     
     def _compute_episode_starts(self):
         """Find the start index of each episode"""
@@ -232,7 +238,10 @@ class LSTM_Dataset(Dataset):
     
     def __len__(self):
         """Return the total size of the dataset"""
-        return len(self.labels_per_sample)
+        if self.mode == 'per_sample':
+            return len(self.labels_per_sample)
+        else:
+            return len(self.static_feats_per_stay)
     
     def __getitem__(self, idx):
         """
@@ -247,41 +256,72 @@ class LSTM_Dataset(Dataset):
         Developer:
             Samer A. Mohamed.
         """
-        # Get episode order for this sample
-        ep_order = self.episode_order_per_sample[idx].item()
-        
-        # Get episode start using pre-computed array (O(1)!)
-        episode_start = self.episode_starts[ep_order]
-        
-        # Extract dynamic sequence from episode start to current index
-        dynamic_seq = self.dynamic_feats_per_sample[episode_start:idx+1]
-        
-        # Get static features for this episode (ep_order is the correct index!)
-        static_feat = self.static_feats_per_stay[ep_order]  # [D_static]
-        
-        # Replicate static features for each timepoint
-        static_seq = static_feat.unsqueeze(0).repeat(len(dynamic_seq), 1)  # [seq_len, D_static]
-        
-        # Concatenate static and dynamic features
-        sample = torch.cat([static_seq, dynamic_seq], dim=1)  # [seq_len, D_static + D_dyn]
-        
-        # Pad to max_seq_length
-        original_length = len(sample)
-        if original_length < self.max_seq_length:
-            pad_size = self.max_seq_length - len(sample)
-            padding = torch.zeros(pad_size, sample.shape[1], dtype=sample.dtype)
-            sample = torch.cat([sample, padding], dim=0)
-        elif original_length > self.max_seq_length:
-            raise ValueError(
-                f"Episode {ep_order} has length {original_length} which exceeds max_seq_length={self.max_seq_length}. "
-                f"Please check your preprocessed dataset or increase max_seq_length."
-            )
-        
-        return {
+        if self.mode == 'per_sample':
+            # Get episode order for this sample
+            ep_order = self.episode_order_per_sample[idx].item()
+            
+            # Get episode start using pre-computed array (O(1)!)
+            episode_start = self.episode_starts[ep_order]
+            
+            # Extract dynamic sequence from episode start to current index
+            dynamic_seq = self.dynamic_feats_per_sample[episode_start:idx+1]
+            
+            # Get static features for this episode (ep_order is the correct index!)
+            static_feat = self.static_feats_per_stay[ep_order]  # [D_static]
+            
+            # Replicate static features for each timepoint
+            static_seq = static_feat.unsqueeze(0).repeat(len(dynamic_seq), 1)  # [seq_len, D_static]
+            
+            # Concatenate static and dynamic features
+            sample = torch.cat([static_seq, dynamic_seq], dim=1)  # [seq_len, D_static + D_dyn]
+            
+            # Pad to max_seq_length
+            original_length = len(sample)
+            if original_length < self.max_seq_length:
+                pad_size = self.max_seq_length - len(sample)
+                padding = torch.zeros(pad_size, sample.shape[1], dtype=sample.dtype)
+                sample = torch.cat([sample, padding], dim=0)
+            elif original_length > self.max_seq_length:
+                raise ValueError(
+                    f"Episode {ep_order} has length {original_length} which exceeds max_seq_length={self.max_seq_length}. "
+                    f"Please check your preprocessed dataset or increase max_seq_length."
+                )
+
+            return {
             'sequence': sample, 
             'label': self.labels_per_sample[idx], 
             'actual_length': original_length
-        }
+            }
+        else:
+            # Extract dynamic sequence from episode start to current index
+            dynamic_seq = self.dynamic_feats_per_sample[self.episode_order_per_sample==idx]
+            
+            # Get static features for this episode (ep_order is the correct index!)
+            static_feat = self.static_feats_per_stay[idx]  # [D_static]
+            
+            # Replicate static features for each timepoint
+            static_seq = static_feat.unsqueeze(0).repeat(len(dynamic_seq), 1)  # [seq_len, D_static]
+            
+            # Concatenate static and dynamic features
+            sample = torch.cat([static_seq, dynamic_seq], dim=1)  # [seq_len, D_static + D_dyn]
+            
+            # Pad to max_seq_length
+            original_length = len(sample)
+            if original_length < self.max_seq_length:
+                pad_size = self.max_seq_length - len(sample)
+                padding = torch.zeros(pad_size, sample.shape[1], dtype=sample.dtype)
+                sample = torch.cat([sample, padding], dim=0)
+            elif original_length > self.max_seq_length:
+                raise ValueError(
+                    f"Episode {idx} has length {original_length} which exceeds max_seq_length={self.max_seq_length}. "
+                    f"Please check your preprocessed dataset or increase max_seq_length."
+                )
+
+            return {
+            'sequence': sample, 
+            'label': self.labels_per_sample[self.episode_order_per_sample==idx][-1], 
+            'actual_length': original_length
+            }
 
 # ==================== LSTM utility functions ====================
 
@@ -311,7 +351,7 @@ def lstm_collate(batch):
         'labels': labels
     }
 
-def postprocess_features(feat_dict, description):
+def lstm_postprocess_features(feat_dict, description):
     """
     Feature postprocessing function: extracts standardized feature tensors from original dataset dictionary.
 
@@ -346,7 +386,7 @@ def postprocess_features(feat_dict, description):
 
     return postprocessed_tensor
 
-def util_dataset_make(task, data, meta):
+def lstm_util_dataset_make(task, data, meta, train_mode):
     """
     Utility dataset making function: Create an LSTM utility dataset for training/evaluation.
 
@@ -359,6 +399,7 @@ def util_dataset_make(task, data, meta):
         util_dataset (object): LSTM utility dataset for training/evaluation.
         D_static (int): Dimension of postprocessed static features.
         D_dyn (int): Dimension of postprocessed dynamic features.
+        train_mode (str): Training mode (per sample of per episode)
 
     Raises:
         N/A.
@@ -368,9 +409,9 @@ def util_dataset_make(task, data, meta):
     """
 
     # Prepare features (extraction, one-hot encoding, normalization, and grouping)
-    static_features_per_stay_train = postprocess_features(data['features']['static'], 
+    static_features_per_stay_train = lstm_postprocess_features(data['features']['static'], 
         meta['static_feat_description'])             
-    dynamic_features_per_sample_train = postprocess_features(data['features']['dynamic'], 
+    dynamic_features_per_sample_train = lstm_postprocess_features(data['features']['dynamic'], 
         meta['dynamic_feat_description'])
     if task == 'mortality':
         key = 'y_m'
@@ -386,7 +427,8 @@ def util_dataset_make(task, data, meta):
         dynamic_feats_per_sample=dynamic_features_per_sample_train, 
         static_feats_per_stay=static_features_per_stay_train,
         labels_per_sample=labels_per_sample,
-        max_seq_length=meta['max_seq_length']
+        max_seq_length=meta['max_seq_length'],
+        mode = train_mode
     )
 
     # Feature dimensions
@@ -395,7 +437,7 @@ def util_dataset_make(task, data, meta):
 
     return util_dataset, D_static, D_dyn
 
-def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length):
+def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length, train_mode):
     """
     Training function: train model on torch dataset.
 
@@ -405,6 +447,7 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
         task (string): Prognostic task name.
         feat_collection (dict): Dictionary containing feature names and affiliations.
         max_seq_length (int): Maximum length of LSTM sequence.
+        train_mode (str): Training mode (per sample or per episode)
 
     Returns:
         model (torch object): Trained model.
@@ -444,8 +487,8 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
     }
     
     # Extract utility training dataset
-    train_dataset, D_static, D_dyn = util_dataset_make(task, train_dataset_data, model_meta)
-    val_dataset, _, _ = util_dataset_make(task, val_dataset_data, model_meta)
+    train_dataset, D_static, D_dyn = lstm_util_dataset_make(task, train_dataset_data, model_meta, train_mode)
+    val_dataset, _, _ = lstm_util_dataset_make(task, val_dataset_data, model_meta, train_mode)
     
     # Create training dataloader
     train_loader = DataLoader(
@@ -495,13 +538,14 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
         pos_weight = ((labels_per_sample_train == 0).sum() / (labels_per_sample_train == 1).sum())
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)  # Pass as tensor, not float
     
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=0.001)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.0001, weight_decay=0.01)
     
     # Training loop
     history = {'train_loss': [], 'val_loss': []}
     best_val_loss = float('inf')
     patience = 5
     patience_counter = 0
+    best_tau = None
     for epoch in range(50):
         # Training phase
         model.train()
@@ -533,6 +577,8 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
         # Validation phase
         model.eval()
         val_loss = 0
+        all_probs = [] # All validation output probabilities
+        all_labels = [] # All validation labels
         with torch.no_grad():  # No gradients needed for validation
             for batch in val_loader:
                 sequences = batch['sequences'].to(device)
@@ -544,20 +590,45 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
                 outputs = outputs.squeeze(1)
                 loss = criterion(outputs, labels)
                 val_loss += loss.item()
+
+                if task == 'mortality' or task == 'deterioration':
+                    probs = torch.sigmoid(outputs) # Actual probabilities
+
+                    all_probs.append(probs.cpu())
+                    all_labels.append(labels.cpu())
         
         avg_val_loss = val_loss / len(val_loader)
         history['val_loss'].append(avg_val_loss)
         
         print(f"Epoch {epoch+1}: Train Loss = {avg_train_loss:.4f}, Val Loss = {avg_val_loss:.4f}")
 
+        if task == 'mortality' or task == 'deterioration':
+            all_probs = torch.cat(all_probs).numpy().flatten()
+            all_labels = torch.cat(all_labels).numpy().flatten()
+
         # Early stopping check
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
-            best_model_state = model.state_dict().copy()  # Copy to memory
+            best_model_state = copy.deepcopy(model.state_dict())  # Copy to memory
             patience_counter = 0
+
+            if task == 'mortality' or task == 'deterioration':
+                # Evaluate validation statistics
+                tau, youden_max = find_optimal_tau(all_labels, all_probs)
+                print(f"Optimal tau: {tau:.4f}, Youden: {youden_max:.4f}")
+                binary_preds = (all_probs >= tau).astype(int)
+                tn, fp, fn, tp = confusion_matrix(all_labels, binary_preds).ravel()
+                sensitivity = tp / (tp + fn)
+                specificity = tn / (tn + fp)
+                print(f"Sensitivity: {sensitivity:.4f}")
+                print(f"Specificity: {specificity:.4f}")
+            else:
+                tau = None
+
+            best_tau = tau
         else:
             patience_counter += 1
-            if patience_counter >= patience:
+            if patience_counter >= patience and epoch >= 10:
                 print(f"Early stopping at epoch {epoch+1}")
                 break
     
@@ -566,10 +637,11 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
         model.load_state_dict(best_model_state)
 
     model_meta['history'] = history
+    model_meta['tau'] = float(best_tau) # Add threshold to model metadata
     
     return model, model_meta
 
-def generate_checkpoint(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length):
+def generate_checkpoint(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length, train_mode='per_sample'):
     """
     Checkpoint generation function.
 
@@ -579,6 +651,7 @@ def generate_checkpoint(train_dataset_path, val_dataset_path, task, feat_collect
         task (string): Prognostic task name.
         feat_collection (dict): Dictionary containing feature collection.
         max_seq_length (int): Maximum sequence size (maximum stay length in hours).
+        train_mode (str): Training mode (per sample or per episode)
 
     Returns:
         N/A.
@@ -590,22 +663,22 @@ def generate_checkpoint(train_dataset_path, val_dataset_path, task, feat_collect
         Samer A. Mohamed.
     """
     # Train model
-    trained_model, model_metadata = train_model(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length)
+    trained_model, model_metadata = train_model(train_dataset_path, val_dataset_path, task, feat_collection, max_seq_length, train_mode)
 
     # Create the model directory (if not already there)
     model_dir = os.path.join(os.path.dirname(__file__), '../../Checkpoints')
     if not os.path.exists(model_dir):
         os.makedirs(model_dir, exist_ok=True)
-
-    # Add threshold to model metadata (needs update)
-    model_metadata['tau'] = 0.5
     
     # Save model
+    model_id = random.randint(1, 10000)
     torch.save({
         'model_state_dict': trained_model.state_dict(),
         'model_metadata': model_metadata,
         'config': {
-            'task': task
+            'task': task,
+            'mode': train_mode,
+            'ID': model_id
         }
     }, os.path.join(model_dir, f'lstm_{task}.pth'))
     

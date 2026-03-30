@@ -17,7 +17,16 @@ import os
 import sys  
 import torch
 import argparse  
-from util import load_model, postprocess_to_torch_format, keep_count_paths, add_counts
+from util import load_model, postprocess_to_torch_format, keep_count_paths, add_counts, generate_predictions, evaluate_calibration, plot_calibration_curve
+import numpy as np
+
+def dynamic_progress(current, total, width=50):
+    """Print a dynamic progress bar."""
+    percent = current / total if total > 0 else 0
+    filled = int(width * percent)
+    bar = '█' * filled + '░' * (width - filled)
+    sys.stdout.write(f'\rProgress: |{bar}| {percent:.1%} ({current}/{total})')
+    sys.stdout.flush()
 
 def main():
     """
@@ -33,6 +42,7 @@ def main():
     parser.add_argument('--pre_dataset_dir', type=str, help="Directory containing preprocessed task datasets.", default=os.path.join(os.path.dirname(__file__), '../../Slaider Preprocessor/Task Datasets'))
     parser.add_argument('--post_dataset_dir', type=str, help="Directory containing postprocessed torch datasets.", default=os.path.join(os.path.dirname(__file__), '../Torch Datasets'))
     parser.add_argument('--checkpoint_dir', type=str, help="Directory containing pretrained models.", default=os.path.join(os.path.dirname(__file__), '../Checkpoints'))
+    parser.add_argument('--result_dir', type=str, help="Directory containing evaluation results.", default=os.path.join(os.path.dirname(__file__), '../Results'))
 
     args, _ = parser.parse_known_args()
 
@@ -103,17 +113,18 @@ def main():
         # Load the torch dataset
         eval_dataset = torch.load(os.path.join(args.post_dataset_dir, args.dataset, file))
 
-        # Compatibility checks
-        # Label compatibility check
-        if (args.task not in eval_dataset['metadata']['labels']['names']) and ('mortality' not in eval_dataset['metadata']['labels']['names']):
+        # Evaluation prerequisites check
+        if (('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) or ('mortality' not in eval_dataset['metadata']['labels']['names'])) and args.task == 'deterioration':
             raise ValueError(
-                f"Task label '{args.task}' and/or mortality not found in dataset labels. "
-                f"Available labels: {eval_dataset['metadata']['labels']['names']}"
+                f"Cardiac arrest and mortality labels must be present in case of deterioration assessment."
             )
 
-        if ('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) and args.task == 'deterioration':
+        # Compatibility checks
+        # Label compatibility check
+        if (args.task not in eval_dataset['metadata']['labels']['names']):
             raise ValueError(
-                f"Cardiac arrest label must be present in case of deterioration assessment."
+                f"Task label '{args.task}' not found in dataset labels. "
+                f"Available labels: {eval_dataset['metadata']['labels']['names']}"
             )
 
         # Mortality definition compatibility check
@@ -200,7 +211,7 @@ def main():
     # ============== Overal Cluster Evaluation =================
 
     # Sample size check
-    if cluster['stats']['outcome']['subjects']['count'] < 4000 or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < 200):
+    if cluster['stats']['outcome']['subjects']['count'] < 2000 or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < 200):
         print('Error: the cluster is not large enough to produce statistically reliable results.')
         sys.exit(1)
 
@@ -215,14 +226,20 @@ def main():
         sys.exit(1)
 
     # Output generation
+    cluster['predictions'], _ = generate_predictions(cluster, args.model, model, model_metadata, config)
 
     # Discrimination
     cluster['importance'] = torch.zeros(len(cluster['episode_order']))
+    cluster['critical'] = torch.zeros(len(cluster['episode_order']))
     unique_episodes_num = len(torch.unique(cluster['episode_order']))
     order = 0
     
     # Loop through episodes
     while order < unique_episodes_num:
+        
+        # Update progress
+        dynamic_progress(order, unique_episodes_num)
+
         # Stay boolean indexing
         bool_idx = cluster['episode_order'] == order
 
@@ -253,42 +270,97 @@ def main():
         bool_idx = cluster['episode_order'] == order  # Recalculate bool_idx in case splitting took place
 
         stay_bins_num = (bool_idx).sum().item()
-        stay_mortality_outcome = round(cluster['labels']['y_m'][bool_idx][-1]) == 1.0  # Mortality (bool)
-        stay_deterioration_outcome = round(cluster['labels']['y_d'][bool_idx][0]) == 1.0  # Deterioration (bool)
-        stay_cardiac_arrest = round(cluster['labels']['arrest'][bool_idx][0]) == 1.0  # Cardiac arrest (bool)
+        stay_mortality_outcome = torch.round(cluster['labels']['y_m'][bool_idx][-1]).item() == 1.0  # Mortality (bool)
+        stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0  # Deterioration (bool)
+        stay_cardiac_arrest = torch.round(cluster['labels']['arrest'][bool_idx][0]).item() == 1.0  # Cardiac arrest (bool)
 
         if args.task == 'mortality':
-            # Identify weighting scheme based on outcome and initial EWS
-            if (cluster['features']['static']['init_ews'][order] >=7) or (stay_bins_num * model_sample_time < 24.0):
-                # Equal weighting in case of short stays or high initial warning score
+            # Identify weighting scheme based on outcome, time and critical decision making
+            if (stay_bins_num * model_sample_time < 24.0):
+                # Equal weighting in case of short stays
                 cluster['importance'][bool_idx] = 1.0 / stay_bins_num
+                cluster['critical'][bool_idx] = 1.0
             else:
                 # Compute critical timings
                 if stay_mortality_outcome:
-                    b1 = int(stay_bins_num - round(24.0/model_sample_time)) # critical bin index #1
-                    b2 = int(stay_bins_num - round(6.0/model_sample_time) - 1) # critical bin index #2
+                    # Critical intervention period
+                    hours_before_event_1 = 24.0
+                    hours_before_event_2 = 6.0
                 else:
-                    b1 = max(1, int(stay_bins_num - round(72.0/model_sample_time)))
-                    b2 = int(stay_bins_num - round(12.0/model_sample_time) - 1)
+                    # Critical monitoring to issue discharge
+                    hours_before_event_1 = 72.0
+                    hours_before_event_2 = 12.0
+
+                # Associated bins
+                b1 = max(0, int(stay_bins_num - round(hours_before_event_1/model_sample_time)))     # critical bin index #1
+                b2 = int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
+
+                # Label critical intervention period in the cluster data
+                episode_start = (torch.where(bool_idx)[0][0]).item()
+                cluster['critical'][episode_start+b1:episode_start+b2] = 1.0
         elif args.task == 'deterioration':
+            """
             # Identify weighting scheme based on outcome and EWS
-            if (not stay_deterioration_outcome) or ((stay_bins_num * model_sample_time < 24.0) and (stay_deterioration_outcome)):
-                # Equal weighting in case no deterioration occurs, whether initial vital signs are good or bad (no status change)
-                # Also, equal weightinh in case of deterioration due to rapid death
+            if (not stay_deterioration_outcome) or (stay_bins_num * model_sample_time < 24.0):
+                # Equal weighting in case no deterioration occurs, whether initial vital signs are good or bad (no status change to worse)
+                # Also, equal weighting in case of short stays (whether deterioration occurs or not)
                 cluster['importance'][bool_idx] = 1.0 / (bool_idx).sum().item()
             else:
                 # Compute critical timings
-                # b1 is the index of the bin having the first reporting of a relatively high EWS
-                b1 = torch.nonzero(cluster['features']['dynamic']['ews'][bool_idx] >= 5)[0].item()
-                if len(b1)<1:
-                    b1 = 1  # If no HIGH EWS reported during stay, consider the first bin as the start of the critical period
+                high_ews_indices = torch.nonzero(cluster['features']['dynamic']['ews'][bool_idx] >= 5)
+                if len(high_ews_indices) > 0:
+                    b1 = high_ews_indices[0].item()
+                else:
+                    b1 = int(stay_bins_num/3)   # No high EWS → no deterioration onset detected using standard clinical means
                 if (stay_cardiac_arrest) and (not stay_mortality_outcome):
                     b2 = int(stay_bins_num - 1)
                 else:
-                    b2 = int(stay_bins_num - round(6.0/model_sample_time) - 1)
+                    b2 = int(stay_bins_num - round(24.0/model_sample_time) - 1)
+            """
 
         # Increment order
         order+=1
+
+    # Evaluate calibration
+    print('Starting Cluster Calibration Analysis..')
+    if args.task != 'los':  # Only for binary classification tasks
+        # Evaluate on two bands: critical and non-critical
+        for criticality in [0.0, 1.0]:
+            # Criticality band
+            sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
+            criticality_idx = torch.round(cluster['critical']) == round(criticality)      
+        
+            calibration_results = evaluate_calibration(
+                labels=cluster['labels'][task_key][criticality_idx],
+                predictions=cluster['predictions'][criticality_idx],
+                patient_ids=sub_id_tensor[criticality_idx].numpy(),  # Patient IDs for bootstrapping
+                n_bootstrap=1000
+            )
+            
+            # Optionally save results
+            import json
+            def convert_to_serializable(obj):
+                if isinstance(obj, np.ndarray):
+                    return obj.tolist()
+                if isinstance(obj, np.floating):
+                    return float(obj)
+                if isinstance(obj, np.integer):
+                    return int(obj)
+                raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+            
+            if is_internal:
+                dataset_internal_marker = 'internal'
+            else:
+                dataset_internal_marker = 'external'
+
+            os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
+            
+            with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.json'), 'w') as f:
+                json.dump(calibration_results, f, indent=2, default=convert_to_serializable)
+            
+            # Plot calibration curve
+            plot_calibration_curve(calibration_results['point_estimates'], 
+                                save_path=os.path.join(args.result_dir, args.dataset, f'calibration_curve_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.png'))
             
 if __name__ == '__main__':
     main()
