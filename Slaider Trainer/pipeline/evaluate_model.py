@@ -17,8 +17,9 @@ import os
 import sys  
 import torch
 import argparse  
-from util import load_model, postprocess_to_torch_format, keep_count_paths, add_counts, generate_predictions, evaluate_calibration, plot_calibration_curve
+from util import load_model, postprocess_to_torch_format, keep_count_paths, add_counts, generate_predictions, evaluate_calibration, plot_calibration_curve, soft_threshold_decision, chaos_detection, compute_discrimination_metrics_with_rubin, convert_to_serializable
 import numpy as np
+import json
 
 def dynamic_progress(current, total, width=50):
     """Print a dynamic progress bar."""
@@ -229,9 +230,11 @@ def main():
     cluster['predictions'], _ = generate_predictions(cluster, args.model, model, model_metadata, config)
 
     # Discrimination
-    cluster['importance'] = torch.zeros(len(cluster['episode_order']))
     cluster['critical'] = torch.zeros(len(cluster['episode_order']))
     unique_episodes_num = len(torch.unique(cluster['episode_order']))
+    task_agg_pass = torch.zeros(unique_episodes_num)                     # Initialize all episode discriminative results to fail, until proven otherwise in the analysis
+    task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
+    task_agg_patients = []                                               # Aggregated patient IDs per stay
     order = 0
     
     # Loop through episodes
@@ -240,66 +243,62 @@ def main():
         # Update progress
         dynamic_progress(order, unique_episodes_num)
 
-        # Stay boolean indexing
+        # Aggregate stay outcomes
         bool_idx = cluster['episode_order'] == order
-
-        # Stays with heterogeneous outcomes are split in two
-        unique_stay_labels = torch.unique(cluster['labels'][task_key][bool_idx])
-
-        if (0 in unique_stay_labels and 1 in unique_stay_labels):
-            # Split heterogeneous stays by splitting different outcomes into separate sub-stays
-            zeros_mask = (bool_idx) & (cluster['labels'][task_key] == 0)  # For hybrid-outcome stays, zeros are found last in stay labels
-            zeros_locs = torch.where(zeros_mask)[0]  # Get the indices where ground truth outcome is zero
-            
-            if len(zeros_locs) > 0:
-                # Get the first zero location
-                first_zero_idx = zeros_locs[0].item()
-
-                # Update from that index onward
-                cluster['episode_order'][first_zero_idx:] = cluster['episode_order'][first_zero_idx:] + 1
-                unique_episodes_num+=1
-
-                # Replicate the static features (since static features are on a per-stay basis, unlike other keys which are on a per-sample basis)
-                for feat in cluster['features']['static'].keys():
-                    before = cluster['features']['static'][feat][:order]
-                    after = cluster['features']['static'][feat][order:]
-                    new_value = cluster['features']['static'][feat][order]
-                    cluster['features']['static'][feat] = torch.cat([before, new_value, after])
-
-        # Weighting scheme
-        bool_idx = cluster['episode_order'] == order  # Recalculate bool_idx in case splitting took place
-
         stay_bins_num = (bool_idx).sum().item()
-        stay_mortality_outcome = torch.round(cluster['labels']['y_m'][bool_idx][-1]).item() == 1.0  # Mortality (bool)
-        stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0  # Deterioration (bool)
-        stay_cardiac_arrest = torch.round(cluster['labels']['arrest'][bool_idx][0]).item() == 1.0  # Cardiac arrest (bool)
+
+        episode_start = (torch.where(bool_idx)[0][0]).item()
+        episode_end = episode_start + stay_bins_num
+
+        stay_patient_id = cluster['sub_id'][episode_start]  # First sample's patient ID
+        task_agg_patients.append(stay_patient_id)
 
         if args.task == 'mortality':
-            # Identify weighting scheme based on outcome, time and critical decision making
+            # Mortality (bool)
+            stay_mortality_outcome = torch.round(cluster['labels']['y_m'][bool_idx][-1]).item() == 1.0  
+
+            # Identify stay outcome based on sample outcome, time and critical decision making
             if (stay_bins_num * model_sample_time < 24.0):
-                # Equal weighting in case of short stays
-                cluster['importance'][bool_idx] = 1.0 / stay_bins_num
+                # Criticality spans entire short stays
                 cluster['critical'][bool_idx] = 1.0
+
+                # Aggregate stay outcomes
+                task_agg_pass[order] = soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau'])
+                task_agg_labels[order] = stay_mortality_outcome
             else:
                 # Compute critical timings
                 if stay_mortality_outcome:
                     # Critical intervention period
                     hours_before_event_1 = 24.0
-                    hours_before_event_2 = 6.0
+                    #hours_before_event_2 = 6.0
                 else:
                     # Critical monitoring to issue discharge
                     hours_before_event_1 = 72.0
-                    hours_before_event_2 = 12.0
-
-                # Associated bins
-                b1 = max(0, int(stay_bins_num - round(hours_before_event_1/model_sample_time)))     # critical bin index #1
-                b2 = int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
+                    #hours_before_event_2 = 12.0
 
                 # Label critical intervention period in the cluster data
-                episode_start = (torch.where(bool_idx)[0][0]).item()
-                cluster['critical'][episode_start+b1:episode_start+b2] = 1.0
+                # Associated bins
+                b1 = episode_start + max(0, int(stay_bins_num - round(hours_before_event_1/model_sample_time)))     # critical bin index #1
+                #b2 = episode_start + int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
+
+                # Compute pass label for critical period
+                critical_pass = soft_threshold_decision((cluster['predictions'][b1:episode_end]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau']) == 1.0
+
+                # Compute pass label for non-critical period
+                if b1 > episode_start:
+                    non_critical_pass = chaos_detection((cluster['predictions'][episode_start:b1]).numpy()) < 0.5
+                else:
+                    non_critical_pass = True
+
+                task_agg_pass[order] = float(critical_pass and non_critical_pass)
+                task_agg_labels[order] = stay_mortality_outcome
+                cluster['critical'][b1:episode_end] = 1.0
+
         elif args.task == 'deterioration':
             """
+            stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0  # Deterioration (bool)
+            stay_cardiac_arrest = torch.round(cluster['labels']['arrest'][bool_idx][0]).item() == 1.0  # Cardiac arrest (bool)
+
             # Identify weighting scheme based on outcome and EWS
             if (not stay_deterioration_outcome) or (stay_bins_num * model_sample_time < 24.0):
                 # Equal weighting in case no deterioration occurs, whether initial vital signs are good or bad (no status change to worse)
@@ -321,6 +320,43 @@ def main():
         # Increment order
         order+=1
 
+    task_agg_patients = np.array(task_agg_patients)
+
+    # =============== Computing Discrimination Metrics ===============
+
+    # Compute metrics
+    # Deterioration: use Rubin's rules for within-patient correlation
+    metrics = compute_discrimination_metrics_with_rubin(
+        task_agg_pass, task_agg_labels, task_agg_patients, n_subsamples=100
+    )
+    
+    print("\n" + "="*60)
+    print("DETERIORATION DISCRIMINATION RESULTS (Rubin's Rules)")
+    print("="*60)
+    print(f"Sensitivity: {metrics['sensitivity']['estimate']:.3f} "
+        f"(95% CI: {metrics['sensitivity']['ci_lower']:.3f}–{metrics['sensitivity']['ci_upper']:.3f})")
+    print(f"Specificity: {metrics['specificity']['estimate']:.3f} "
+        f"(95% CI: {metrics['specificity']['ci_lower']:.3f}–{metrics['specificity']['ci_upper']:.3f})")
+    print(f"Precision: {metrics['precision']['estimate']:.3f} "
+        f"(95% CI: {metrics['precision']['ci_lower']:.3f}–{metrics['precision']['ci_upper']:.3f})")
+
+    # Save results
+    os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
+    results = {
+        'task': args.task,
+        'model': args.model,
+        'dataset': args.dataset,
+        'metrics': metrics,
+        'n_stays': len(task_agg_labels),
+        'n_patients': len(np.unique(task_agg_patients)),
+        'positive_rate': float(task_agg_labels.sum() / len(task_agg_labels))
+    }
+
+    with open(os.path.join(args.result_dir, args.dataset, f'discrimination_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
+        json.dump(results, f, indent=2, default=convert_to_serializable)
+    
+    # =============== Computing Calibration Metrics ===============
+
     # Evaluate calibration
     print('Starting Cluster Calibration Analysis..')
     if args.task != 'los':  # Only for binary classification tasks
@@ -336,17 +372,6 @@ def main():
                 patient_ids=sub_id_tensor[criticality_idx].numpy(),  # Patient IDs for bootstrapping
                 n_bootstrap=1000
             )
-            
-            # Optionally save results
-            import json
-            def convert_to_serializable(obj):
-                if isinstance(obj, np.ndarray):
-                    return obj.tolist()
-                if isinstance(obj, np.floating):
-                    return float(obj)
-                if isinstance(obj, np.integer):
-                    return int(obj)
-                raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
             
             if is_internal:
                 dataset_internal_marker = 'internal'

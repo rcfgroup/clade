@@ -1,0 +1,28 @@
+{
+  "task": "mortality",
+  "model": "lstm",
+  "dataset": "CAPAI",
+  "metrics": {
+    "sensitivity": {
+      "estimate": 0.7223357321568139,
+      "ci_lower": 0.6750287762098209,
+      "ci_upper": 0.7696426881038069,
+      "df": 29034.07636948093
+    },
+    "specificity": {
+      "estimate": 0.25458288323797545,
+      "ci_lower": 0.23543121484899665,
+      "ci_upper": 0.27373455162695426,
+      "df": 40200.04517565771
+    },
+    "precision": {
+      "estimate": 0.1448666079621069,
+      "ci_lower": 0.1284118200142188,
+      "ci_upper": 0.161321395909995,
+      "df": 76816.86936278833
+    }
+  },
+  "n_stays": 2847,
+  "n_patients": 2457,
+  "positive_rate": 0.14330874383449554
+}
