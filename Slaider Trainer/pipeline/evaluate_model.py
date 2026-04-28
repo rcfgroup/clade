@@ -55,7 +55,7 @@ def main():
         exit(1)  
         
     model, model_metadata, config = load_model(task=args.task, checkpoint_path=model_path) 
-    is_internal = model_metadata['training_set_metadata']['dataset_name'] == args.dataset                                                                                               # Determine if internal or external dataset
+    is_internal = model_metadata['training_set_metadata']['dataset_name'] == args.dataset                                                                                               # Determine internal or external dataset
     files_to_evaluate = ['test.pt'] if is_internal else ['train.pt', 'val.pt', 'test.pt']
 
     # Check if dataset needs conversion
@@ -173,6 +173,7 @@ def main():
         if 'stats' not in cluster.keys():
             cluster['stats'] = keep_count_paths(eval_dataset['stats'])  # Copy statistics from first file
         else:
+            "requires testing"
             cluster['stats'] = add_counts(original=eval_dataset['stats'], reduced=cluster['stats'])  # Add statistics from later files
 
         # Append static features
@@ -263,8 +264,8 @@ def main():
                 cluster['critical'][bool_idx] = 1.0
 
                 # Aggregate stay outcomes
-                task_agg_pass[order] = soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau'])
-                task_agg_labels[order] = stay_mortality_outcome
+                task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau']))
+                task_agg_labels[order] = int(stay_mortality_outcome)
             else:
                 # Compute critical timings
                 if stay_mortality_outcome:
@@ -282,7 +283,7 @@ def main():
                 #b2 = episode_start + int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
 
                 # Compute pass label for critical period
-                critical_pass = soft_threshold_decision((cluster['predictions'][b1:episode_end]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau']) == 1.0
+                critical_pass = soft_threshold_decision((cluster['predictions'][b1:episode_end]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau'])
 
                 # Compute pass label for non-critical period
                 if b1 > episode_start:
@@ -290,8 +291,8 @@ def main():
                 else:
                     non_critical_pass = True
 
-                task_agg_pass[order] = float(critical_pass and non_critical_pass)
-                task_agg_labels[order] = stay_mortality_outcome
+                task_agg_pass[order] = int(critical_pass and non_critical_pass)
+                task_agg_labels[order] = int(stay_mortality_outcome)
                 cluster['critical'][b1:episode_end] = 1.0
 
         elif args.task == 'deterioration':
@@ -358,8 +359,9 @@ def main():
     # =============== Computing Calibration Metrics ===============
 
     # Evaluate calibration
-    print('Starting Cluster Calibration Analysis..')
     if args.task != 'los':  # Only for binary classification tasks
+        print('Starting Cluster Calibration Analysis..')
+
         # Evaluate on two bands: critical and non-critical
         for criticality in [0.0, 1.0]:
             # Criticality band

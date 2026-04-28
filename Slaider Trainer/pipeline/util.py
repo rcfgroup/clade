@@ -18,7 +18,6 @@ import torch
 import torch.nn.functional as F
 import json
 from tqdm import tqdm
-import numpy as np
 from sklearn.metrics import roc_curve
 from tqdm import tqdm
 
@@ -769,62 +768,110 @@ def convert_to_serializable(obj):
     raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
 # ================= DISCRIMINATION METRICS ====================
-from scipy.special import factorial
 
-def soft_threshold_decision(predictions, is_deteriorated, threshold=0.5, steepness=10,
-                            min_correct_rate=0.8, min_agreement=0.48):
+from math import factorial
+from scipy import stats
+
+def soft_threshold_decision(
+    predictions: np.ndarray,
+    is_deteriorated: bool,
+    threshold: float = 0.5,
+    min_correct_fraction: float = 0.8,
+    curvature: float = 2.5,
+) -> bool:
     """
-    Binary decision based on:
-    1. At least min_correct_rate of predictions on correct side of threshold
-    2. The remaining predictions (on wrong side) must be close to threshold
-       (enforced by setting them to threshold and checking sigmoid agreement)
-
+    Decision with soft tolerance based on strength of correct predictions.
+    
+    Accepts if BOTH conditions hold:
+        1. At least min_correct_fraction of predictions are on the correct side.
+        2. The average margin of incorrect predictions is <= tolerance,
+           where tolerance is determined by the strength of correct predictions
+           via an exponential mapping.
+    
     Args:
-        predictions (np array): array of model output probabilities.
-        is_deteriorated (bool): is the outcome positive (True) or negative (False)?
-        threshold (float): decision threshold based on probability
-        steepness (int): a penalty metric for the sigmoid function
-        min_correct_rate (float): the smallest acceptable proportion of correct model outcomes
-        min_agreement (float): a parameter that determines how close the incorrect model outcomes 
-            must be to the true threshold in order not to corrupt the validity of the outcome
-
+        predictions: Array of probabilities in [0, 1]
+        is_deteriorated: True if ground truth outcome is positive
+        threshold: Decision boundary (predictions >= threshold = "positive")
+        min_correct_fraction: Minimum proportion of predictions on correct side
+        curvature: Exponential steepness. Higher = more forgiving at high strength.
+                   Range 1-5 works well. Default 2.5.
+    
     Returns:
-        Passed (float): did the model pass for this time segment or not?
+        bool: True if the ensemble passes the decision criteria
+
+    Developer:
+        Samer A. Mohamed
     """
+    epsilon = 1e-8
+    
+    if len(predictions) == 0:
+        raise ValueError("predictions array cannot be empty")
+    
     if is_deteriorated:
-        correct_side = predictions >= threshold
-        # For sigmoid: we want high weights for predictions above threshold
-        # But for wrong-side predictions, we set them to threshold to test closeness
-        adjusted = predictions.copy()
-        adjusted[~correct_side] = threshold  # Only modify wrong-side predictions
-        weights = 1 / (1 + np.exp(-steepness * (adjusted - threshold)))
+        correct_mask = predictions >= threshold
+        margin = predictions - threshold
     else:
-        correct_side = predictions < threshold
-        # For non-deteriorated: we want low weights (high weights when below threshold)
-        # Reverse sigmoid, and set wrong-side predictions to threshold
-        adjusted = predictions.copy()
-        adjusted[~correct_side] = threshold
-        weights = 1 / (1 + np.exp(steepness * (adjusted - threshold)))
+        correct_mask = predictions < threshold
+        margin = threshold - predictions
     
-    correct_rate = correct_side.mean()
-    agreement_score = weights.mean()
+    correct_fraction = correct_mask.mean()
     
-    passed = float((correct_rate >= min_correct_rate) and (agreement_score >= min_agreement))
+    # Condition 1: enough correct predictions
+    if correct_fraction < min_correct_fraction:
+        return False
     
-    return passed
+    # Get margins of correct predictions and calculate strength
+    correct_margins = margin[correct_mask]
+    max_possible_margin = (1 - threshold) if is_deteriorated else threshold
+    s = np.mean(correct_margins) / (max_possible_margin + epsilon)
+    s = np.clip(s, 0.0, 1.0)
+    
+    # Perform nonlinear mapping to calculate tolerance for incorrect predictions
+    # r = normalized tolerance in [0, 1]
+    denom = 1 - np.exp(curvature)
+    r = (1 - np.exp(curvature * s)) / (denom + epsilon)
+    
+    max_tolerance = threshold if is_deteriorated else (1 - threshold)
+    tolerance = r * max_tolerance
+    
+    # Condition 2: incorrect predictions must be within tolerance
+    incorrect_mask = ~correct_mask
+    if np.sum(incorrect_mask) == 0:
+        return True  # No incorrect predictions to reject
+    
+    incorrect_margins = -margin[incorrect_mask]  # Convert to positive distances
+    mean_incorrect = np.mean(incorrect_margins)
+    
+    return mean_incorrect <= tolerance
 
 def autocorrelation_lag1(predictions):
     """
     Calculate lag-1 autocorrelation.
     High values (close to 1) indicate smooth, predictable series.
-    Low values (close to 0) indicate randomness/chaos.
+    Low values (close to 0 or negative) indicate randomness/chaos.
+    For constant series, returns 1.0 (perfect predictability).
+
+    Args:
+        predictions (np array): time series array
+
+    Returns:
+        autocorr (float): autocorrelation in range [-1, 1]. Returns 1.0 for
+                         constant series or insufficient data.
+
+    Developer:
+        Samer A. Mohamed
     """
     if len(predictions) < 2:
         return 1.0
     
-    x = predictions - predictions.mean()
-    autocorr = np.corrcoef(x[:-1], x[1:])[0, 1]
-    return autocorr if not np.isnan(autocorr) else 0.0
+    # np.corrcoef centres internally, so mean-centring is redundant
+    autocorr = np.corrcoef(predictions[:-1], predictions[1:])[0, 1]
+    
+    # For constant series, corrcoef returns NaN; constant is perfectly predictable
+    if np.isnan(autocorr):
+        return 1.0
+    
+    return autocorr
 
 def permutation_entropy(predictions, order=3, delay=1, normalize=True):
     """
@@ -838,82 +885,236 @@ def permutation_entropy(predictions, order=3, delay=1, normalize=True):
     
     Returns:
         entropy: 0 = perfectly predictable, 1 = completely random
-    """
-    n = len(predictions)
-    if n < order + delay:
-        return 0.0  # Insufficient data
-    
-    # Create ordinal patterns
-    patterns = []
-    for i in range(n - (order-1)*delay):
-        # Extract embedding vector
-        indices = [i + k*delay for k in range(order)]
-        pattern = np.argsort(predictions[indices])
-        patterns.append(tuple(pattern))
-    
-    # Count pattern frequencies
-    unique, counts = np.unique(patterns, return_counts=True)
-    probs = counts / len(patterns)
-    
-    # Calculate Shannon entropy
-    entropy = -np.sum(probs * np.log(probs + 1e-10))
-    
-    # Normalize to [0,1]
-    if normalize:
-        max_entropy = np.log(factorial(order))
-        entropy = entropy / max_entropy if max_entropy > 0 else 0
-    
-    return entropy
-
-def chaos_detection(predictions, min_for_entropy=8, 
-                    acf_weight=0.6, cv_weight=0.4,
-                    eps=1e-6):
-    """
-    Hybrid approach: use permutation entropy when possible,
-    fall back to autocorrelation for very short series.
-
-    Args:
-        predictions: time series array
-        min_for_entropy: minimum number of samples for the entropy approach.
-        acf_weight: autocorrelation lag weight
-        cv_weight: CV weight
-        eps: negligible increment for stability
-    
-    Returns:
-        chaos_score (float): 0 = non-chaotic, 1 = chaotic
 
     Developer:
         Samer A. Mohamed
     """
     n = len(predictions)
+    if n < (order - 1) * delay + 1:
+        return 0.0
+
+    patterns = []
+    for i in range(n - (order - 1) * delay):
+        indices = [i + k * delay for k in range(order)]
+        values = predictions[indices]
+        pattern = tuple(sorted(range(order), key=lambda k: (values[k], k)))
+        patterns.append(pattern)
+
+    _, counts = np.unique(patterns, return_counts=True)
+    probs = counts / len(patterns)
+    entropy = -np.sum(probs * np.log(probs))
+
+    if normalize:
+        max_entropy = np.log(factorial(order))
+        entropy = entropy / max_entropy if max_entropy > 0 else 0.0
+
+    return entropy
+
+def chaos_detection(predictions, 
+                    min_for_entropy=8,
+                    transition_width=3):
+    """
+    Quantifies the magnitude of chaos in ensemble predictions.
     
-    # Explicit handling for very short series
+    Uses permutation entropy for longer series, with smooth blending
+    to ACF-based fallback for very short series.
+    
+    Args:
+        predictions: time series array (values typically in [0,1])
+        min_for_entropy: minimum number of samples for full entropy method
+        transition_width: number of samples over which to blend methods
+    
+    Returns:
+        chaos_score (float): 0 = non-chaotic (predictable), 1 = chaotic (random)
+    
+    Developer:
+        Samer A. Mohamed
+    """
+    n = len(predictions)
+    transition_width = min(transition_width, min_for_entropy - 1)
+    
+    # Very short series: cannot detect chaos meaningfully
     if n < 3:
         return 0.0
     
-    if n >= min_for_entropy:
-        # Use permutation entropy
-        order = 3 if n < 15 else 4
-        entropy = permutation_entropy(predictions, order=order)
-        chaos_score = entropy
+    # Compute ACF-based fallback score (always, for blending)
+    acf = autocorrelation_lag1(predictions)
+    # Map ACF from [-1,1] to [0,1] where 0 = predictable, 1 = chaotic
+    # acf = 1 → perfect predictability → score 0
+    # acf = -1 → perfect anti-correlation → score 1
+    # acf = 0 → uncorrelated → score 0.5
+    fallback_score = (1 - acf) / 2
+    
+    # Determine order based on series length (with documentation)
+    # order 3: needs >=3 samples, max 6 patterns (good for n < 15)
+    # order 4: needs >=4 samples, max 24 patterns (good for 15 ≤ n < 50)
+    # order 5: needs >=5 samples, max 120 patterns (good for n ≥ 50)
+    if n >= 50:
+        order = 5
+    elif n >= 15:
+        order = 4
     else:
-        # Fall back to autocorrelation + CV
-        acf = autocorrelation_lag1(predictions)
-        
-        # Normalize ACF from [-1,1] to [0,1] where 0 = non-chaotic, 1 = chaotic
-        # acf = 1 → perfect predictability → chaos_score contribution 0
-        # acf = -1 → perfect anti-correlation (alternating) → chaotic
-        acf_norm = (1 - acf) / 2  # Maps 1→0, -1→1, 0→0.5
-        
-        # Robust CV with epsilon to avoid division by zero
-        mean_adj = max(predictions.mean(), eps)
-        cv = predictions.std() / mean_adj
-        cv_norm = min(1.0, cv)  # Cap at 1
-        
-        # Combine (normalized to 0-1)
-        chaos_score = acf_norm * acf_weight + cv_norm * cv_weight
+        order = 3
+    
+    # Smooth blending between fallback and entropy
+    transition_start = min_for_entropy - transition_width
+    transition_end = min_for_entropy
+
+    # Compute entropy score
+    if n > transition_start:
+        entropy_score = permutation_entropy(predictions, order=order)
+    
+    if n <= transition_start:
+        # Very short series: use only fallback
+        chaos_score = fallback_score
+    elif n >= transition_end:
+        # Long enough series: use only entropy
+        chaos_score = entropy_score
+    else:
+        # Transition zone: blend between the two
+        blend = (n - transition_start) / transition_width
+        chaos_score = (1 - blend) * fallback_score + blend * entropy_score
     
     return chaos_score
+
+def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
+    """
+    Compute sensitivity, specificity, precision with Wald CIs.
+    Assumes independent stays (no within-patient correlation) since death occurs only once per patient.
+    """
+    # Convert to numpy
+    if torch.is_tensor(task_agg_pass):
+        task_agg_pass = task_agg_pass.numpy()
+    if torch.is_tensor(task_agg_labels):
+        task_agg_labels = task_agg_labels.numpy()
+    
+    # Confusion matrix counts
+    tp = ((task_agg_pass == 1) & (task_agg_labels == 1)).sum()
+    tn = ((task_agg_pass == 0) & (task_agg_labels == 0)).sum()
+    fp = ((task_agg_pass == 1) & (task_agg_labels == 0)).sum()
+    fn = ((task_agg_pass == 0) & (task_agg_labels == 1)).sum()
+    
+    n_pos = (task_agg_labels == 1).sum()
+    n_neg = (task_agg_labels == 0).sum()
+    
+    sensitivity = tp / n_pos if n_pos > 0 else np.nan
+    
+    # Wald CIs (using your formula)
+    z = 1.96
+    sens_se = np.sqrt(sensitivity * (1 - sensitivity) / n_pos) if n_pos > 0 else np.nan
+    
+    return {
+        'sensitivity': {'estimate': sensitivity, 'ci_lower': sensitivity - z * sens_se, 'ci_upper': sensitivity + z * sens_se, 'n': n_pos}
+    }
+
+
+def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, n_subsamples=100):
+    """
+    Compute sensitivity, specificity, precision using Rubin's rules
+    to account for within-patient correlation (multiple stays per patient).
+
+    Args:
+        task_agg_pass (torch tensor): Aggregated stay predictions
+        task_agg_labels (torch tensor): Aggregated stay labels
+        patient_ids (np array): ID numbers associated with patients
+        n_subsamples (int): The number of subsamples for the rubin analysis
+
+    Returns:
+        discrimination dictionary
+
+    Developer:
+        Samer A. Mohamed
+    """
+    # Convert to numpy
+    if torch.is_tensor(task_agg_pass):
+        task_agg_pass = task_agg_pass.numpy()
+    if torch.is_tensor(task_agg_labels):
+        task_agg_labels = task_agg_labels.numpy()
+    
+    unique_patients = np.unique(patient_ids)
+    
+    # Store estimates from each subsample
+    sens_estimates = []
+    spec_estimates = []
+    prec_estimates = []
+    sens_variances = []
+    spec_variances = []
+    prec_variances = []
+
+    # Precompute once: for each patient, get all their indices
+    patient_to_indices = {p: np.where(patient_ids == p)[0] for p in unique_patients}
+    
+    for _ in range(n_subsamples):
+        # Subsample: select one stay per patient (if patient has multiple stays)
+        # Vectorized: collect one random index per patient
+        selected = np.array([np.random.choice(patient_to_indices[p]) for p in unique_patients])
+        
+        subsample_pass = task_agg_pass[selected]
+        subsample_labels = task_agg_labels[selected]
+        
+        # Compute metrics for this subsample
+        tp = ((subsample_pass == 1) & (subsample_labels == 1)).sum()
+        tn = ((subsample_pass == 0) & (subsample_labels == 0)).sum()
+        fp = ((subsample_pass == 1) & (subsample_labels == 0)).sum()
+        fn = ((subsample_pass == 0) & (subsample_labels == 1)).sum()
+        
+        n_pos = (subsample_labels == 1).sum()
+        n_neg = (subsample_labels == 0).sum()
+        
+        sens = tp / n_pos if n_pos > 0 else np.nan
+        spec = tn / n_neg if n_neg > 0 else np.nan
+        prec = tp / (tp + fp) if (tp + fp) > 0 else np.nan
+        
+        # Variance for this subsample (using your formula: s_hat * (1 - s_hat) / N)
+        sens_var = sens * (1 - sens) / n_pos if n_pos > 0 else np.nan
+        spec_var = spec * (1 - spec) / n_neg if n_neg > 0 else np.nan
+        prec_var = prec * (1 - prec) / (tp + fp) if (tp + fp) > 0 else np.nan
+        
+        sens_estimates.append(sens)
+        spec_estimates.append(spec)
+        prec_estimates.append(prec)
+        sens_variances.append(sens_var)
+        spec_variances.append(spec_var)
+        prec_variances.append(prec_var)
+    
+    # Rubin's rules for each metric
+    def rubin_combine(estimates, variances):
+        # Remove NaN entries (e.g., subsamples with no positive cases)
+        valid_mask = ~(np.isnan(estimates) | np.isnan(variances))
+        estimates = estimates[valid_mask]
+        variances = variances[valid_mask]
+        J = len(estimates)
+        
+        if J < 2:
+            return np.nan, np.nan, np.nan, 0
+        
+        s_bar = np.mean(estimates)
+        W = np.mean(variances)
+        B = np.var(estimates, ddof=1)
+        
+        V_total = W + (1 + 1/J) * B
+        
+        if B > 0:
+            v = (J - 1) * (1 + W / ((1 + 1/J) * B))**2
+        else:
+            v = J - 1
+        
+        v = max(v, 0.1)  # Prevent degenerate cases
+        t = stats.t.ppf(0.975, v)
+        
+        ci_lower = s_bar - t * np.sqrt(V_total)
+        ci_upper = s_bar + t * np.sqrt(V_total)
+        
+        return s_bar, ci_lower, ci_upper, v
+    
+    return {
+        'sensitivity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
+                                rubin_combine(np.array(sens_estimates), np.array(sens_variances)))),
+        'specificity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
+                                rubin_combine(np.array(spec_estimates), np.array(spec_variances)))),
+        'precision': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
+                              rubin_combine(np.array(prec_estimates), np.array(prec_variances))))
+    }
 
 # ==================== CALIBRATION METRICS ====================
 
@@ -936,6 +1137,9 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     
     Returns:
         dict: Calibration metrics and reliability curve data
+
+    Developer:
+        Samer A. Mohamed
     """
     # Convert to numpy arrays if needed
     if torch.is_tensor(predictions):
@@ -1094,6 +1298,9 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
     
     Returns:
         dict: Bootstrap statistics with confidence intervals
+
+    Developer:
+        Samer A. Mohamed
     """
     np.random.seed(random_seed)
     
@@ -1184,6 +1391,9 @@ def plot_calibration_curve(metrics, save_path=None):
     Args:
         metrics: Output from compute_calibration_metrics or bootstrap_calibration_metrics
         save_path: Optional path to save the figure
+
+    Developer:
+        Samer A. Mohamed
     """
     import matplotlib.pyplot as plt
     
@@ -1231,6 +1441,9 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
     
     Returns:
         dict: Complete calibration results
+
+    Developer:
+        Samer A. Mohamed
     """
     # Extract labels
     labels = labels.numpy()
@@ -1288,124 +1501,3 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
     
     return calibration_results
 
-# =============== DISCRIMINATION METRICS ===============
-
-from scipy import stats
-
-def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
-    """
-    Compute sensitivity, specificity, precision with Wald CIs.
-    Assumes independent stays (no within-patient correlation) since death occurs only once per patient.
-    """
-    # Convert to numpy
-    if torch.is_tensor(task_agg_pass):
-        task_agg_pass = task_agg_pass.numpy()
-    if torch.is_tensor(task_agg_labels):
-        task_agg_labels = task_agg_labels.numpy()
-    
-    # Confusion matrix counts
-    tp = ((task_agg_pass == 1) & (task_agg_labels == 1)).sum()
-    tn = ((task_agg_pass == 0) & (task_agg_labels == 0)).sum()
-    fp = ((task_agg_pass == 1) & (task_agg_labels == 0)).sum()
-    fn = ((task_agg_pass == 0) & (task_agg_labels == 1)).sum()
-    
-    n_pos = (task_agg_labels == 1).sum()
-    n_neg = (task_agg_labels == 0).sum()
-    
-    sensitivity = tp / n_pos if n_pos > 0 else np.nan
-    
-    # Wald CIs (using your formula)
-    z = 1.96
-    sens_se = np.sqrt(sensitivity * (1 - sensitivity) / n_pos) if n_pos > 0 else np.nan
-    
-    return {
-        'sensitivity': {'estimate': sensitivity, 'ci_lower': sensitivity - z * sens_se, 'ci_upper': sensitivity + z * sens_se, 'n': n_pos}
-    }
-
-
-def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, n_subsamples=100):
-    """
-    Compute sensitivity, specificity, precision using Rubin's rules
-    to account for within-patient correlation (multiple stays per patient).
-    """
-    # Convert to numpy
-    if torch.is_tensor(task_agg_pass):
-        task_agg_pass = task_agg_pass.numpy()
-    if torch.is_tensor(task_agg_labels):
-        task_agg_labels = task_agg_labels.numpy()
-    
-    unique_patients = np.unique(patient_ids)
-    
-    # Store estimates from each subsample
-    sens_estimates = []
-    spec_estimates = []
-    prec_estimates = []
-    sens_variances = []
-    spec_variances = []
-    prec_variances = []
-    
-    for _ in range(n_subsamples):
-        # Subsample: select one stay per patient (if patient has multiple stays)
-        subsample_pass = []
-        subsample_labels = []
-        
-        for patient in unique_patients:
-            patient_mask = patient_ids == patient
-            patient_indices = np.where(patient_mask)[0]
-            
-            if len(patient_indices) > 0:
-                # Randomly select one stay for this patient
-                idx = np.random.choice(patient_indices)
-                subsample_pass.append(task_agg_pass[idx])
-                subsample_labels.append(task_agg_labels[idx])
-        
-        subsample_pass = np.array(subsample_pass)
-        subsample_labels = np.array(subsample_labels)
-        
-        # Compute metrics for this subsample
-        tp = ((subsample_pass == 1) & (subsample_labels == 1)).sum()
-        tn = ((subsample_pass == 0) & (subsample_labels == 0)).sum()
-        fp = ((subsample_pass == 1) & (subsample_labels == 0)).sum()
-        fn = ((subsample_pass == 0) & (subsample_labels == 1)).sum()
-        
-        n_pos = (subsample_labels == 1).sum()
-        n_neg = (subsample_labels == 0).sum()
-        
-        sens = tp / n_pos if n_pos > 0 else np.nan
-        spec = tn / n_neg if n_neg > 0 else np.nan
-        prec = tp / (tp + fp) if (tp + fp) > 0 else np.nan
-        
-        # Variance for this subsample (using your formula: s_hat * (1 - s_hat) / N)
-        sens_var = sens * (1 - sens) / n_pos if n_pos > 0 else np.nan
-        spec_var = spec * (1 - spec) / n_neg if n_neg > 0 else np.nan
-        prec_var = prec * (1 - prec) / (tp + fp) if (tp + fp) > 0 else np.nan
-        
-        sens_estimates.append(sens)
-        spec_estimates.append(spec)
-        prec_estimates.append(prec)
-        sens_variances.append(sens_var)
-        spec_variances.append(spec_var)
-        prec_variances.append(prec_var)
-    
-    # Rubin's rules for each metric
-    def rubin_combine(estimates, variances):
-        J = len(estimates)
-        s_bar = np.nanmean(estimates)
-        W = np.nanmean(variances)
-        B = np.nanvar(estimates, ddof=1) if J > 1 else 0
-        V_total = W + (1 + 1/J) * B
-        v = (J - 1) * (1 + W / ((1 + 1/J) * B))**2 if B > 0 else J - 1
-        t = stats.t.ppf(0.975, v) if v > 0 else 1.96
-        ci_lower = s_bar - t * np.sqrt(V_total)
-        ci_upper = s_bar + t * np.sqrt(V_total)
-        return s_bar, ci_lower, ci_upper, v
-    
-    sens_est, sens_low, sens_up, sens_df = rubin_combine(sens_estimates, sens_variances)
-    spec_est, spec_low, spec_up, spec_df = rubin_combine(spec_estimates, spec_variances)
-    prec_est, prec_low, prec_up, prec_df = rubin_combine(prec_estimates, prec_variances)
-    
-    return {
-        'sensitivity': {'estimate': sens_est, 'ci_lower': sens_low, 'ci_upper': sens_up, 'df': sens_df},
-        'specificity': {'estimate': spec_est, 'ci_lower': spec_low, 'ci_upper': spec_up, 'df': spec_df},
-        'precision': {'estimate': prec_est, 'ci_lower': prec_low, 'ci_upper': prec_up, 'df': prec_df}
-    }
