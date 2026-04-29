@@ -230,131 +230,155 @@ def main():
     # Output generation
     cluster['predictions'], _ = generate_predictions(cluster, args.model, model, model_metadata, config)
 
-    # Discrimination
-    cluster['critical'] = torch.zeros(len(cluster['episode_order']))
-    unique_episodes_num = len(torch.unique(cluster['episode_order']))
-    task_agg_pass = torch.zeros(unique_episodes_num)                     # Initialize all episode discriminative results to fail, until proven otherwise in the analysis
-    task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
-    task_agg_patients = []                                               # Aggregated patient IDs per stay
-    order = 0
-    
-    # Loop through episodes
-    while order < unique_episodes_num:
-        
-        # Update progress
-        dynamic_progress(order, unique_episodes_num)
-
-        # Aggregate stay outcomes
-        bool_idx = cluster['episode_order'] == order
-        stay_bins_num = (bool_idx).sum().item()
-
-        episode_start = (torch.where(bool_idx)[0][0]).item()
-        episode_end = episode_start + stay_bins_num
-
-        stay_patient_id = cluster['sub_id'][episode_start]  # First sample's patient ID
-        task_agg_patients.append(stay_patient_id)
-
-        if args.task == 'mortality':
-            # Mortality (bool)
-            stay_mortality_outcome = torch.round(cluster['labels']['y_m'][bool_idx][-1]).item() == 1.0  
-
-            # Identify stay outcome based on sample outcome, time and critical decision making
-            if (stay_bins_num * model_sample_time < 24.0):
-                # Criticality spans entire short stays
-                cluster['critical'][bool_idx] = 1.0
-
-                # Aggregate stay outcomes
-                task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau']))
-                task_agg_labels[order] = int(stay_mortality_outcome)
-            else:
-                # Compute critical timings
-                if stay_mortality_outcome:
-                    # Critical intervention period
-                    hours_before_event_1 = 24.0
-                    #hours_before_event_2 = 6.0
-                else:
-                    # Critical monitoring to issue discharge
-                    hours_before_event_1 = 72.0
-                    #hours_before_event_2 = 12.0
-
-                # Label critical intervention period in the cluster data
-                # Associated bins
-                b1 = episode_start + max(0, int(stay_bins_num - round(hours_before_event_1/model_sample_time)))     # critical bin index #1
-                #b2 = episode_start + int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
-
-                # Compute pass label for critical period
-                critical_pass = soft_threshold_decision((cluster['predictions'][b1:episode_end]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau'])
-
-                # Compute pass label for non-critical period
-                if b1 > episode_start:
-                    non_critical_pass = chaos_detection((cluster['predictions'][episode_start:b1]).numpy()) < 0.5
-                else:
-                    non_critical_pass = True
-
-                task_agg_pass[order] = int(critical_pass and non_critical_pass)
-                task_agg_labels[order] = int(stay_mortality_outcome)
-                cluster['critical'][b1:episode_end] = 1.0
-
-        elif args.task == 'deterioration':
-            """
-            stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0  # Deterioration (bool)
-            stay_cardiac_arrest = torch.round(cluster['labels']['arrest'][bool_idx][0]).item() == 1.0  # Cardiac arrest (bool)
-
-            # Identify weighting scheme based on outcome and EWS
-            if (not stay_deterioration_outcome) or (stay_bins_num * model_sample_time < 24.0):
-                # Equal weighting in case no deterioration occurs, whether initial vital signs are good or bad (no status change to worse)
-                # Also, equal weighting in case of short stays (whether deterioration occurs or not)
-                cluster['importance'][bool_idx] = 1.0 / (bool_idx).sum().item()
-            else:
-                # Compute critical timings
-                high_ews_indices = torch.nonzero(cluster['features']['dynamic']['ews'][bool_idx] >= 5)
-                if len(high_ews_indices) > 0:
-                    b1 = high_ews_indices[0].item()
-                else:
-                    b1 = int(stay_bins_num/3)   # No high EWS → no deterioration onset detected using standard clinical means
-                if (stay_cardiac_arrest) and (not stay_mortality_outcome):
-                    b2 = int(stay_bins_num - 1)
-                else:
-                    b2 = int(stay_bins_num - round(24.0/model_sample_time) - 1)
-            """
-
-        # Increment order
-        order+=1
-
-    task_agg_patients = np.array(task_agg_patients)
-
     # =============== Computing Discrimination Metrics ===============
 
-    # Compute metrics
-    # Deterioration: use Rubin's rules for within-patient correlation
-    metrics = compute_discrimination_metrics_with_rubin(
-        task_agg_pass, task_agg_labels, task_agg_patients, n_subsamples=100
-    )
-    
-    print("\n" + "="*60)
-    print("DETERIORATION DISCRIMINATION RESULTS (Rubin's Rules)")
-    print("="*60)
-    print(f"Sensitivity: {metrics['sensitivity']['estimate']:.3f} "
-        f"(95% CI: {metrics['sensitivity']['ci_lower']:.3f}–{metrics['sensitivity']['ci_upper']:.3f})")
-    print(f"Specificity: {metrics['specificity']['estimate']:.3f} "
-        f"(95% CI: {metrics['specificity']['ci_lower']:.3f}–{metrics['specificity']['ci_upper']:.3f})")
-    print(f"Precision: {metrics['precision']['estimate']:.3f} "
-        f"(95% CI: {metrics['precision']['ci_lower']:.3f}–{metrics['precision']['ci_upper']:.3f})")
+    if args.task != 'los':  # Only for binary classification tasks
+        print('Starting Cluster Discrimination Analysis..')
+        cluster['critical'] = torch.zeros(len(cluster['episode_order']))
+        unique_episodes_num = len(torch.unique(cluster['episode_order']))
+        task_agg_pass = torch.zeros(unique_episodes_num)                     # Initialize all episode discriminative results to fail, until proven otherwise in the analysis
+        task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
+        task_agg_patients = []                                               # Aggregated patient IDs per stay
+        order = 0
+        
+        # Loop through episodes
+        while order < unique_episodes_num:
+            
+            # Update progress
+            dynamic_progress(order, unique_episodes_num)
 
-    # Save results
-    os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
-    results = {
-        'task': args.task,
-        'model': args.model,
-        'dataset': args.dataset,
-        'metrics': metrics,
-        'n_stays': len(task_agg_labels),
-        'n_patients': len(np.unique(task_agg_patients)),
-        'positive_rate': float(task_agg_labels.sum() / len(task_agg_labels))
-    }
+            # Aggregate stay outcomes
+            bool_idx = cluster['episode_order'] == order
+            stay_bins_num = (bool_idx).sum().item()
 
-    with open(os.path.join(args.result_dir, args.dataset, f'discrimination_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
-        json.dump(results, f, indent=2, default=convert_to_serializable)
+            episode_start = (torch.where(bool_idx)[0][0]).item()
+            episode_end = episode_start + stay_bins_num
+
+            stay_patient_id = cluster['sub_id'][episode_start]  # First sample's patient ID
+            task_agg_patients.append(stay_patient_id)
+
+            if args.task == 'mortality':
+                # Mortality (bool)
+                stay_mortality_outcome = torch.round(cluster['labels']['y_m'][bool_idx][-1]).item() == 1.0  
+
+                # Identify stay outcome based on sample outcome, time and critical decision making
+                if (stay_bins_num * model_sample_time < 24.0):
+                    # Criticality spans entire short stays
+                    cluster['critical'][bool_idx] = 1.0
+
+                    # Aggregate stay outcomes
+                    task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau']))
+                    task_agg_labels[order] = int(stay_mortality_outcome)
+                else:
+                    # Compute critical timings
+                    if stay_mortality_outcome:
+                        # Critical intervention period
+                        hours_before_event_1 = 24.0
+                        #hours_before_event_2 = 6.0
+                    else:
+                        # Critical monitoring to issue discharge
+                        hours_before_event_1 = 72.0
+                        #hours_before_event_2 = 12.0
+
+                    # Label critical intervention period in the cluster data
+                    # Associated bins
+                    b1 = episode_start + max(0, int(stay_bins_num - round(hours_before_event_1/model_sample_time)))     # critical bin index #1
+                    #b2 = episode_start + int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
+
+                    # Compute pass label for critical period
+                    critical_pass = soft_threshold_decision((cluster['predictions'][b1:episode_end]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau'])
+
+                    # Compute pass label for non-critical period
+                    if b1 > episode_start:
+                        non_critical_pass = chaos_detection((cluster['predictions'][episode_start:b1]).numpy()) < 0.5
+                    else:
+                        non_critical_pass = True
+
+                    task_agg_pass[order] = int(critical_pass and non_critical_pass)
+                    task_agg_labels[order] = int(stay_mortality_outcome)
+                    cluster['critical'][b1:episode_end] = 1.0
+
+            elif args.task == 'deterioration':
+                # Deterioration (bool)
+                stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0
+
+                # Identify stay outcome based on sample outcome and EWS
+                if (not stay_deterioration_outcome) or (stay_bins_num * model_sample_time < 24.0):
+                    # Criticality spans entire short or non-deteriorated stays
+                    cluster['critical'][bool_idx] = 1.0
+
+                    # Aggregate stay outcomes
+                    task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_deterioration_outcome, threshold=model_metadata['tau']))
+                    task_agg_labels[order] = int(stay_deterioration_outcome)
+                else:
+                    # Compute critical timings
+                    # In deterioration, a critical time window starts with high EWS or assumed to start around first 1/3 of stay
+                    high_ews_indices = torch.nonzero(cluster['features']['dynamic']['ews'][bool_idx] >= 5)
+                    if len(high_ews_indices) > 0:
+                        b1 = episode_start + high_ews_indices[0].item()
+                    else:
+                        b1 = episode_start + int(stay_bins_num/3)   # No high EWS → no deterioration onset detected using standard clinical means
+
+                    # Compute pass label for critical period
+                    positive_outcome_period = torch.nonzero((cluster['labels']['y_d'] == 1.0) & bool_idx).squeeze()
+                    negative_outcome_period = torch.nonzero((cluster['labels']['y_d'] == 0.0) & bool_idx).squeeze() # For mixed deterioration profile, also compute stabilization period
+
+                    if len(positive_outcome_period) > 0:
+                        critical_pass_positive = soft_threshold_decision((cluster['predictions'][positive_outcome_period]).numpy(), is_deteriorated=True, threshold=model_metadata['tau'])
+                    else:
+                        critical_pass_positive = True
+
+                    if len(negative_outcome_period) * model_sample_time >= 5:
+                        # Assume stability period is meaningful only if at least 5 hours have passed
+                        critical_pass_negative = soft_threshold_decision((cluster['predictions'][negative_outcome_period]).numpy(), is_deteriorated=False, threshold=model_metadata['tau'])
+                    else:
+                        critical_pass_negative = True
+
+                    critical_pass = critical_pass_positive & critical_pass_negative
+
+                    # Compute pass label for non-critical period
+                    if b1 > episode_start:
+                        non_critical_pass = chaos_detection((cluster['predictions'][episode_start:b1]).numpy()) < 0.5
+                    else:
+                        non_critical_pass = True
+
+                    task_agg_pass[order] = int(critical_pass and non_critical_pass)
+                    task_agg_labels[order] = int(stay_deterioration_outcome)
+                    cluster['critical'][b1:episode_end] = 1.0
+
+            # Increment order
+            order+=1
+
+        task_agg_patients = np.array(task_agg_patients)
+
+        # Compute metrics
+        # Use Rubin's rules for within-patient correlation
+        metrics = compute_discrimination_metrics_with_rubin(
+            task_agg_pass, task_agg_labels, task_agg_patients, n_subsamples=100
+        )
+        
+        print("\n" + "="*60)
+        print("DISCRIMINATION RESULTS (Rubin's Rules)")
+        print("="*60)
+        print(f"Sensitivity: {metrics['sensitivity']['estimate']:.3f} "
+            f"(95% CI: {metrics['sensitivity']['ci_lower']:.3f}–{metrics['sensitivity']['ci_upper']:.3f})")
+        print(f"Specificity: {metrics['specificity']['estimate']:.3f} "
+            f"(95% CI: {metrics['specificity']['ci_lower']:.3f}–{metrics['specificity']['ci_upper']:.3f})")
+
+        # Save results
+        os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
+        results = {
+            'task': args.task,
+            'model': args.model,
+            'dataset': args.dataset,
+            'metrics': metrics,
+            'n_stays': len(task_agg_labels),
+            'n_patients': len(np.unique(task_agg_patients)),
+            'positive_rate': float(task_agg_labels.sum() / len(task_agg_labels))
+        }
+
+        with open(os.path.join(args.result_dir, args.dataset, f'discrimination_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
+            json.dump(results, f, indent=2, default=convert_to_serializable)
     
     # =============== Computing Calibration Metrics ===============
 
@@ -388,6 +412,25 @@ def main():
             # Plot calibration curve
             plot_calibration_curve(calibration_results['point_estimates'], 
                                 save_path=os.path.join(args.result_dir, args.dataset, f'calibration_curve_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.png'))
+
+    # =============== Computing Regression Metrics ===============
+
+    # Evaluate regression
+    if args.task == 'los':
+        print('Starting Cluster Regression Analysis..')
+
+        # Characterize time samples in terms of associated stay length and remaining los duration
+        cluster['episode_length'] = get_stay_lengths(cluster['episode_order'])
+        short_idx = cluster['episode_length'] * model_sample_time <= 24     # Short stays
+        medium_idx = (cluster['episode_length'] * model_sample_time > 24) & (cluster['episode_length'] * model_sample_time < 72)    # Medium stays
+        long_idx = cluster['episode_length'] * model_sample_time >= 72  # Long stays
+        early_idx = cluster['labels'][task_key] > 72    # Early times in stays
+        late_idx = cluster['labels'][task_key] <= 72    # Late times in stays
+
+        # Perform analysis on full cluster
+        sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
+        regression_results_cluster = compute_length_of_stay_metrics(predictions=cluster['predictions'], labels=cluster['labels'][task_key], patient_ids=sub_id_tensor)
+
             
 if __name__ == '__main__':
     main()

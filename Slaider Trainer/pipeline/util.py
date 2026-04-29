@@ -19,7 +19,6 @@ import torch.nn.functional as F
 import json
 from tqdm import tqdm
 from sklearn.metrics import roc_curve
-from tqdm import tqdm
 
 # ==================== POSTPROCESSING ====================
 
@@ -991,8 +990,6 @@ def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
     # Confusion matrix counts
     tp = ((task_agg_pass == 1) & (task_agg_labels == 1)).sum()
     tn = ((task_agg_pass == 0) & (task_agg_labels == 0)).sum()
-    fp = ((task_agg_pass == 1) & (task_agg_labels == 0)).sum()
-    fn = ((task_agg_pass == 0) & (task_agg_labels == 1)).sum()
     
     n_pos = (task_agg_labels == 1).sum()
     n_neg = (task_agg_labels == 0).sum()
@@ -1036,10 +1033,8 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
     # Store estimates from each subsample
     sens_estimates = []
     spec_estimates = []
-    prec_estimates = []
     sens_variances = []
     spec_variances = []
-    prec_variances = []
 
     # Precompute once: for each patient, get all their indices
     patient_to_indices = {p: np.where(patient_ids == p)[0] for p in unique_patients}
@@ -1055,27 +1050,21 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         # Compute metrics for this subsample
         tp = ((subsample_pass == 1) & (subsample_labels == 1)).sum()
         tn = ((subsample_pass == 0) & (subsample_labels == 0)).sum()
-        fp = ((subsample_pass == 1) & (subsample_labels == 0)).sum()
-        fn = ((subsample_pass == 0) & (subsample_labels == 1)).sum()
         
         n_pos = (subsample_labels == 1).sum()
         n_neg = (subsample_labels == 0).sum()
         
         sens = tp / n_pos if n_pos > 0 else np.nan
         spec = tn / n_neg if n_neg > 0 else np.nan
-        prec = tp / (tp + fp) if (tp + fp) > 0 else np.nan
         
         # Variance for this subsample (using your formula: s_hat * (1 - s_hat) / N)
         sens_var = sens * (1 - sens) / n_pos if n_pos > 0 else np.nan
         spec_var = spec * (1 - spec) / n_neg if n_neg > 0 else np.nan
-        prec_var = prec * (1 - prec) / (tp + fp) if (tp + fp) > 0 else np.nan
         
         sens_estimates.append(sens)
         spec_estimates.append(spec)
-        prec_estimates.append(prec)
         sens_variances.append(sens_var)
         spec_variances.append(spec_var)
-        prec_variances.append(prec_var)
     
     # Rubin's rules for each metric
     def rubin_combine(estimates, variances):
@@ -1111,9 +1100,7 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         'sensitivity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
                                 rubin_combine(np.array(sens_estimates), np.array(sens_variances)))),
         'specificity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
-                                rubin_combine(np.array(spec_estimates), np.array(spec_variances)))),
-        'precision': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
-                              rubin_combine(np.array(prec_estimates), np.array(prec_variances))))
+                                rubin_combine(np.array(spec_estimates), np.array(spec_variances))))
     }
 
 # ==================== CALIBRATION METRICS ====================
@@ -1124,10 +1111,12 @@ from scipy.stats import chi2
 from scipy.special import expit  # sigmoid function
 import warnings
 from sklearn.calibration import calibration_curve
+import statsmodels.api as sm
+import matplotlib.pyplot as plt
 
 def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_width'):
     """
-    Compute calibration metrics including ECE, MCE, ACE, and reliability curve data.
+    Compute calibration metrics including ECE, MCE, weighted_rmse_calibration, and reliability curve data.
     
     Args:
         predictions (np.ndarray): Predicted probabilities (0-1)
@@ -1146,11 +1135,6 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
         predictions = predictions.numpy()
     if torch.is_tensor(labels):
         labels = labels.numpy()
-    
-    # Sort predictions and corresponding labels
-    order = np.argsort(predictions)
-    predictions_sorted = predictions[order]
-    labels_sorted = labels[order]
     
     # Create bins based on method
     if method == 'equal_frequency':
@@ -1209,21 +1193,26 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     bin_weights = np.array([b['n_samples'] for b in bin_stats]) / len(predictions)
     
     # ECE: Expected Calibration Error (weighted average)
-    ece = np.sum(bin_weights * np.abs(bin_pred_means - bin_true_means))
+    non_empty_mask = np.array([b['n_samples'] > 0 for b in bin_stats])
+    ece = np.sum(bin_weights[non_empty_mask] * np.abs(
+        bin_pred_means[non_empty_mask] - bin_true_means[non_empty_mask]
+    ))
     
     # MCE: Maximum Calibration Error (worst-case)
-    mce = np.max(np.abs(bin_pred_means - bin_true_means))
+    if non_empty_mask.any():
+        mce = np.max(np.abs(bin_pred_means[non_empty_mask] - bin_true_means[non_empty_mask]))
+    else:
+        mce = 0.0
     
-    # ACE: Adaptive Calibration Error (bin-weighted with sample size adjustment)
-    ace = np.sqrt(np.sum(bin_weights * (bin_pred_means - bin_true_means)**2))
+    # Weighted RMSE of calibration error
+    weighted_rmse = np.sqrt(np.sum(bin_weights * (bin_pred_means - bin_true_means)**2))
     
     # Brier Score
     brier = np.mean((predictions - labels) ** 2)
     
     # Calibration slope and intercept (calibration-in-the-large)
-    import statsmodels.api as sm
-    logit_preds = np.log(predictions / (1 - predictions + 1e-10))  # logit transform
-    logit_preds = np.clip(logit_preds, -10, 10)  # Avoid infinities
+    predictions_clipped = np.clip(predictions, 1e-10, 1 - 1e-10)
+    logit_preds = np.log(predictions_clipped / (1 - predictions_clipped))
     
     # Fit logistic regression
     X = sm.add_constant(logit_preds)
@@ -1236,40 +1225,52 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     
     # Hosmer-Lemeshow test
     n_groups = 10
-    order = np.argsort(predictions)
-    labels_sorted = labels[order]
-    predictions_sorted = predictions[order]
+    hl_order = np.argsort(predictions)
+    labels_sorted = labels[hl_order]
+    predictions_sorted = predictions[hl_order]
     
     group_size = len(predictions) // n_groups
     observed = []
     expected = []
+    group_pred_means = []
+    group_sizes = []
+    
     for i in range(n_groups):
         start = i * group_size
         end = (i + 1) * group_size if i < n_groups - 1 else len(predictions)
         group_labels = labels_sorted[start:end]
         group_preds = predictions_sorted[start:end]
         
+        n_g = len(group_labels)
+        p_bar = group_preds.mean()
+        
         observed.append(np.sum(group_labels))
         expected.append(np.sum(group_preds))
+        group_pred_means.append(p_bar)
+        group_sizes.append(n_g)
     
     observed = np.array(observed)
     expected = np.array(expected)
-    hl_stat = np.sum((observed - expected)**2 / (expected * (1 - expected / group_size)))
+    group_pred_means = np.array(group_pred_means)
+    group_sizes = np.array(group_sizes)
+
+    denom = group_sizes * group_pred_means * (1 - group_pred_means)
+    valid = denom > 0
+    hl_stat = np.sum((observed[valid] - expected[valid])**2 / denom[valid])
     hl_pvalue = 1 - chi2.cdf(hl_stat, n_groups - 2)
     
     # Spiegelhalter's z-test
-    # Z = (sum((p_i - y_i) * (1 - 2p_i))) / sqrt(sum(p_i * (1 - p_i) * (1 - 2p_i)^2))
     p = predictions
     y = labels
     numerator = np.sum((p - y) * (1 - 2 * p))
     denominator = np.sqrt(np.sum(p * (1 - p) * (1 - 2 * p)**2))
     spiegelhalter_z = numerator / denominator
-    spiegelhalter_pvalue = 2 * (1 - 0.5 * (1 + np.abs(spiegelhalter_z)))  # two-tailed
+    spiegelhalter_pvalue = 2 * (1 - stats.norm.cdf(np.abs(spiegelhalter_z)))
     
     return {
         'ece': ece,
         'mce': mce,
-        'ace': ace,
+        'weighted_rmse_calibration': weighted_rmse,
         'brier': brier,
         'calibration_slope': calibration_slope,
         'calibration_intercept': calibration_intercept,
@@ -1310,27 +1311,21 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
     
     # Store bootstrap results
     bootstrap_results = {
-        'ece': [], 'mce': [], 'ace': [], 'brier': [],
+        'ece': [], 'mce': [], 'weighted_rmse_calibration': [], 'brier': [],
         'calibration_slope': [], 'calibration_intercept': [],
         'hl_statistic': [], 'hl_pvalue': [],
         'spiegelhalter_z': [], 'spiegelhalter_pvalue': []
     }
+    patient_index_map = {p: np.where(patient_ids == p)[0] for p in unique_patients}
     
     for i in tqdm(range(n_bootstrap), desc="Bootstrapping"):
         # Resample patients with replacement
         bootstrap_patients = np.random.choice(unique_patients, size=n_patients, replace=True)
         
         # Collect all samples from resampled patients
-        bootstrap_preds = []
-        bootstrap_labels = []
-        
-        for patient in bootstrap_patients:
-            patient_mask = patient_ids == patient
-            bootstrap_preds.extend(predictions[patient_mask])
-            bootstrap_labels.extend(labels[patient_mask])
-        
-        bootstrap_preds = np.array(bootstrap_preds)
-        bootstrap_labels = np.array(bootstrap_labels)
+        indices = np.concatenate([patient_index_map[p] for p in bootstrap_patients])
+        bootstrap_preds = predictions[indices]
+        bootstrap_labels = labels[indices]
         
         # Skip if too few samples for calibration
         if len(bootstrap_preds) < 100:
@@ -1341,7 +1336,7 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
             metrics = compute_calibration_metrics(bootstrap_preds, bootstrap_labels, n_bins=n_bins)
             bootstrap_results['ece'].append(metrics['ece'])
             bootstrap_results['mce'].append(metrics['mce'])
-            bootstrap_results['ace'].append(metrics['ace'])
+            bootstrap_results['weighted_rmse_calibration'].append(metrics['weighted_rmse_calibration'])
             bootstrap_results['brier'].append(metrics['brier'])
             bootstrap_results['calibration_slope'].append(metrics['calibration_slope'])
             bootstrap_results['calibration_intercept'].append(metrics['calibration_intercept'])
@@ -1365,8 +1360,8 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
                     'ci_lower': ci_lower['ece'], 'ci_upper': ci_upper['ece']},
             'mce': {'mean': np.mean(bootstrap_results['mce']), 'std': np.std(bootstrap_results['mce']),
                     'ci_lower': ci_lower['mce'], 'ci_upper': ci_upper['mce']},
-            'ace': {'mean': np.mean(bootstrap_results['ace']), 'std': np.std(bootstrap_results['ace']),
-                    'ci_lower': ci_lower['ace'], 'ci_upper': ci_upper['ace']},
+            'weighted_rmse_calibration': {'mean': np.mean(bootstrap_results['weighted_rmse_calibration']), 'std': np.std(bootstrap_results['weighted_rmse_calibration']),
+                    'ci_lower': ci_lower['weighted_rmse_calibration'], 'ci_upper': ci_upper['weighted_rmse_calibration']},
             'brier': {'mean': np.mean(bootstrap_results['brier']), 'std': np.std(bootstrap_results['brier']),
                       'ci_lower': ci_lower['brier'], 'ci_upper': ci_upper['brier']},
             'calibration_slope': {'mean': np.mean(bootstrap_results['calibration_slope']), 
@@ -1395,7 +1390,6 @@ def plot_calibration_curve(metrics, save_path=None):
     Developer:
         Samer A. Mohamed
     """
-    import matplotlib.pyplot as plt
     
     reliability_data = metrics['reliability_data'] if 'reliability_data' in metrics else metrics['point_estimates']['reliability_data']
     
@@ -1412,11 +1406,6 @@ def plot_calibration_curve(metrics, save_path=None):
     # Reliability curve with confidence bands
     plt.fill_between(bin_pred_means, bin_lower, bin_upper, alpha=0.3, color='gray', label='95% CI')
     plt.plot(bin_pred_means, bin_true_means, 'b-o', markersize=6, linewidth=2, label='Model')
-    
-    # Histogram of predictions (on top)
-    ax2 = plt.gca().twinx()
-    ax2.hist(bin_pred_means, bins=20, alpha=0.3, color='gray', weights=bin_pred_means, label='Distribution')
-    ax2.set_ylabel('Sample density', color='gray')
     
     plt.xlabel('Mean predicted probability')
     plt.ylabel('Observed proportion')
@@ -1446,7 +1435,8 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
         Samer A. Mohamed
     """
     # Extract labels
-    labels = labels.numpy()
+    if torch.is_tensor(labels):
+        labels = labels.numpy()
     
     # Convert predictions to numpy if needed
     if torch.is_tensor(predictions):
@@ -1483,8 +1473,8 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
           f"(95% CI: {calibration_results['bootstrap']['ece']['ci_lower']:.4f}–{calibration_results['bootstrap']['ece']['ci_upper']:.4f})")
     print(f"  MCE: {calibration_results['point_estimates']['mce']:.4f} "
           f"(95% CI: {calibration_results['bootstrap']['mce']['ci_lower']:.4f}–{calibration_results['bootstrap']['mce']['ci_upper']:.4f})")
-    print(f"  ACE: {calibration_results['point_estimates']['ace']:.4f} "
-          f"(95% CI: {calibration_results['bootstrap']['ace']['ci_lower']:.4f}–{calibration_results['bootstrap']['ace']['ci_upper']:.4f})")
+    print(f"  WEIGHTED RMSE: {calibration_results['point_estimates']['weighted_rmse_calibration']:.4f} "
+          f"(95% CI: {calibration_results['bootstrap']['weighted_rmse_calibration']['ci_lower']:.4f}–{calibration_results['bootstrap']['weighted_rmse_calibration']['ci_upper']:.4f})")
     print()
     print("CALIBRATION-IN-THE-LARGE")
     print(f"  Slope: {calibration_results['point_estimates']['calibration_slope']:.3f} "
@@ -1501,3 +1491,216 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
     
     return calibration_results
 
+# ==================== REGRESSION METRICS ====================
+
+def get_stay_lengths(stay_ids):
+    """
+    Create a tensor where each element is the length of its associated stay.
+    
+    Args:
+        stay_ids (torch.Tensor): 1D tensor of stay IDs (sorted, consecutive)
+    
+    Returns:
+        torch.Tensor: Same shape as stay_ids, each element = length of that stay
+
+    Developer:
+        Samer A. Mohamed
+    """
+    # Count occurrences of each stay ID
+    lengths = torch.bincount(stay_ids)
+    
+    # Map each ID to its count
+    return lengths[stay_ids]
+
+def compute_length_of_stay_metrics(predictions, labels, patient_ids, 
+                                    n_bootstrap=1000, random_seed=42,
+                                    clinical_horizon=24.0):
+    """
+    Compute length-of-stay prediction metrics with patient-level bootstrapping.
+    
+    For each stratum within a cluster, all predictions of remaining length of stay
+    are analysed at the prediction level to preserve the time-varying nature of
+    the model's outputs. Patient-level bootstrapping accounts for within-patient
+    correlation.
+    
+    Args:
+        predictions (np.ndarray or torch.Tensor): Predicted remaining LoS (hours)
+        labels (np.ndarray or torch.Tensor): Actual remaining LoS (hours)
+        patient_ids (np.ndarray): Patient IDs for each prediction (same length)
+        n_bootstrap (int): Number of bootstrap resamples (default: 1000)
+        random_seed (int): Seed for reproducibility (default: 42)
+        clinical_horizon (float): Hours threshold for clinical metrics (default: 24)
+    
+    Returns:
+        dict: Dictionary containing:
+            - point_estimates: Metrics computed on full dataset
+            - bootstrap: Bootstrap statistics with confidence intervals
+            - n_patients: Number of unique patients
+            - n_predictions: Total number of predictions
+    
+    Developer:
+        Samer A. Mohamed
+    """
+    # Convert to numpy if needed
+    if torch.is_tensor(predictions):
+        predictions = predictions.numpy()
+    if torch.is_tensor(labels):
+        labels = labels.numpy()
+    if torch.is_tensor(patient_ids):
+        patient_ids = patient_ids.numpy()
+    
+    np.random.seed(random_seed)
+    
+    # Remove NaN/inf values if present
+    valid_mask = ~(np.isnan(predictions) | np.isnan(labels) | np.isinf(predictions) | np.isinf(labels))
+    predictions = predictions[valid_mask]
+    labels = labels[valid_mask]
+    patient_ids = patient_ids[valid_mask]
+    
+    if len(predictions) == 0:
+        raise ValueError("No valid predictions after removing NaN/inf values")
+    
+    # Get unique patients
+    unique_patients = np.unique(patient_ids)
+    n_patients = len(unique_patients)
+    
+    # Precompute patient index map for efficient bootstrap
+    patient_index_map = {p: np.where(patient_ids == p)[0] for p in unique_patients}
+    
+    # Helper function to compute all metrics
+    def compute_metrics(preds, labels_):
+        errors = preds - labels_
+        abs_errors = np.abs(errors)
+        squared_errors = errors ** 2
+        ape = np.abs(errors / (labels_ + 1e-8)) * 100  # Percentage error, avoid division by zero
+        
+        mse = np.mean(squared_errors)
+        
+        return {
+            'mean_signed_error': np.mean(errors),
+            'mae': np.mean(abs_errors),
+            'rmse': np.sqrt(mse),
+            'mape': np.mean(ape),
+            'clinical_within_24h': np.mean(abs_errors <= clinical_horizon),
+            'clinical_early_24h': np.mean(errors <= -clinical_horizon),  # Predicted early (risk)
+            'clinical_late_24h': np.mean(errors >= clinical_horizon),     # Predicted late (resource)
+            'n_samples': len(preds)
+        }
+    
+    # Point estimates on full dataset
+    point_estimates = compute_metrics(predictions, labels)
+    
+    # Bootstrap storage
+    bootstrap_results = {
+        'mean_signed_error': [],
+        'mae': [],
+        'rmse': [],
+        'mape': [],
+        'clinical_within_24h': [],
+        'clinical_early_24h': [],
+        'clinical_late_24h': []
+    }
+    
+    for _ in tqdm(range(n_bootstrap), desc="Bootstrapping"):
+        # Resample patients with replacement
+        bootstrap_patients = np.random.choice(unique_patients, size=n_patients, replace=True)
+        
+        # Collect all predictions from resampled patients
+        indices = np.concatenate([patient_index_map[p] for p in bootstrap_patients])
+        bootstrap_preds = predictions[indices]
+        bootstrap_labels = labels[indices]
+        
+        # Skip if too few samples
+        if len(bootstrap_preds) < 10:
+            continue
+        
+        # Compute metrics on bootstrap sample
+        try:
+            metrics = compute_metrics(bootstrap_preds, bootstrap_labels)
+            for key in bootstrap_results.keys():
+                bootstrap_results[key].append(metrics[key])
+        except Exception:
+            continue
+    
+    # Check for successful bootstrap iterations
+    n_success = len(bootstrap_results['mae'])
+    if n_success == 0:
+        return {'error': 'No successful bootstrap iterations', 'point_estimates': point_estimates}
+    
+    # Compute bootstrap confidence intervals (percentile method)
+    bootstrap_summary = {}
+    for key in bootstrap_results.keys():
+        values = np.array(bootstrap_results[key])
+        bootstrap_summary[key] = {
+            'mean': np.mean(values),
+            'std': np.std(values),
+            'ci_lower': np.percentile(values, 2.5),
+            'ci_upper': np.percentile(values, 97.5),
+            'median': np.median(values)
+        }
+    bootstrap_summary['n_bootstrap_success'] = n_success
+    
+    return {
+        'point_estimates': point_estimates,
+        'bootstrap': bootstrap_summary,
+        'n_patients': n_patients,
+        'n_predictions': len(predictions),
+        'clinical_horizon_hours': clinical_horizon
+    }
+
+
+def print_length_of_stay_report(metrics, decimals=2):
+    """
+    Pretty-print the length-of-stay metrics report.
+    
+    Args:
+        metrics: Output from compute_length_of_stay_metrics
+        decimals: Number of decimal places for output
+    """
+    if 'error' in metrics:
+        print(f"ERROR: {metrics['error']}")
+        return
+    
+    fmt = f"{{:.{decimals}f}}"
+    
+    print("=" * 70)
+    print("LENGTH-OF-STAY PREDICTION METRICS")
+    print("=" * 70)
+    print(f"\nDataset: {metrics['n_predictions']} predictions from {metrics['n_patients']} patients")
+    print(f"Clinical horizon: {metrics['clinical_horizon_hours']:.0f} hours")
+    
+    print("\n" + "-" * 70)
+    print("POINT ESTIMATES (Full Dataset)")
+    print("-" * 70)
+    
+    pe = metrics['point_estimates']
+    print(f"Mean Signed Error (MSE):     {fmt.format(pe['mean_signed_error']):>10} hours")
+    print(f"Mean Absolute Error (MAE):   {fmt.format(pe['mae']):>10} hours")
+    print(f"Root Mean Squared Error:     {fmt.format(pe['rmse']):>10} hours")
+    print(f"Mean Absolute Percentage:    {fmt.format(pe['mape']):>10} %")
+    print()
+    print("CLINICAL METRICS (within ±{}h):".format(int(metrics['clinical_horizon_hours'])))
+    print(f"  Within {metrics['clinical_horizon_hours']:.0f}h:        {fmt.format(pe['clinical_within_24h']*100):>10} %")
+    print(f"  >={metrics['clinical_horizon_hours']:.0f}h early (risk): {fmt.format(pe['clinical_early_24h']*100):>10} %")
+    print(f"  >={metrics['clinical_horizon_hours']:.0f}h late (resource): {fmt.format(pe['clinical_late_24h']*100):>10} %")
+    
+    print("\n" + "-" * 70)
+    print("BOOTSTRAP 95% CONFIDENCE INTERVALS (Patient-level, n={})".format(
+        metrics['bootstrap']['n_bootstrap_success']))
+    print("-" * 70)
+    
+    for key, value in metrics['bootstrap'].items():
+        if key == 'n_bootstrap_success':
+            continue
+        print(f"{key.replace('_', ' ').title():<25}: "
+              f"{fmt.format(value['ci_lower']):>8} to {fmt.format(value['ci_upper']):>8}  "
+              f"(mean: {fmt.format(value['mean'])})")
+    
+    print("\n" + "=" * 70)
+    print("INTERPRETATION NOTES")
+    print("=" * 70)
+    print("• Mean Signed Error (MSE): Negative = systematic overprediction (predicting longer stays)")
+    print("                         Positive = systematic underprediction (predicting shorter stays)")
+    print("• Early predictions (>24h early): Safety concern → risk of premature discharge")
+    print("• Late predictions (>24h late): Resource concern → potential bed blocking")
+    print("=" * 70)
