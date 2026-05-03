@@ -213,7 +213,8 @@ def main():
     # ============== Overal Cluster Evaluation =================
 
     # Sample size check
-    if cluster['stats']['outcome']['subjects']['count'] < 2000 or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < 200):
+    MIN_SIGNIFICANT_FIGURE = 2000
+    if cluster['stats']['outcome']['subjects']['count'] < MIN_SIGNIFICANT_FIGURE or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < 200):
         print('Error: the cluster is not large enough to produce statistically reliable results.')
         sys.exit(1)
 
@@ -290,7 +291,7 @@ def main():
 
                     # Compute pass label for non-critical period
                     if b1 > episode_start:
-                        non_critical_pass = chaos_detection((cluster['predictions'][episode_start:b1]).numpy()) < 0.5
+                        non_critical_pass = ~chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
                     else:
                         non_critical_pass = True
 
@@ -338,7 +339,7 @@ def main():
 
                     # Compute pass label for non-critical period
                     if b1 > episode_start:
-                        non_critical_pass = chaos_detection((cluster['predictions'][episode_start:b1]).numpy()) < 0.5
+                        non_critical_pass = ~chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
                     else:
                         non_critical_pass = True
 
@@ -418,19 +419,66 @@ def main():
     # Evaluate regression
     if args.task == 'los':
         print('Starting Cluster Regression Analysis..')
+        regression_results = {}
 
         # Characterize time samples in terms of associated stay length and remaining los duration
         cluster['episode_length'] = get_stay_lengths(cluster['episode_order'])
-        short_idx = cluster['episode_length'] * model_sample_time <= 24     # Short stays
-        medium_idx = (cluster['episode_length'] * model_sample_time > 24) & (cluster['episode_length'] * model_sample_time < 72)    # Medium stays
-        long_idx = cluster['episode_length'] * model_sample_time >= 72  # Long stays
-        early_idx = cluster['labels'][task_key] > 72    # Early times in stays
-        late_idx = cluster['labels'][task_key] <= 72    # Late times in stays
+        short_idx = cluster['episode_length'] * model_sample_time <= 24     # Short stays (<= 24 hours)
+        medium_idx = (cluster['episode_length'] * model_sample_time > 24) & (cluster['episode_length'] * model_sample_time < 72)    # Medium stays (between 24 and 72 hours)
+        long_idx = cluster['episode_length'] * model_sample_time >= 72  # Long stays (>= 72 hours)
+        early_idx = cluster['labels'][task_key] > 72.0    # Early times in stays (> 72 hrs before discharge/death)
+        late_idx = cluster['labels'][task_key] <= 72.0    # Late times in stays (<= 72 hrs before discharge/death)
 
         # Perform analysis on full cluster
         sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
-        regression_results_cluster = compute_length_of_stay_metrics(predictions=cluster['predictions'], labels=cluster['labels'][task_key], patient_ids=sub_id_tensor)
+        regression_results['cluster'] = compute_length_of_stay_metrics(predictions=cluster['predictions'], labels=cluster['labels'][task_key], patient_ids=sub_id_tensor)
+        print_length_of_stay_report(regression_results['cluster'], cluster_name='All Stays')
 
+        # Perform analysis on short stays alone
+        if torch.sum(short_idx) >= MIN_SIGNIFICANT_FIGURE:
+            regression_results['short'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][short_idx], labels=cluster['labels'][task_key][short_idx], patient_ids=sub_id_tensor[short_idx])
+            print_length_of_stay_report(regression_results['short'], cluster_name='Short Stays')
+        else:
+            print('Short stays are not statistically significant, skipping regression analysis..')
+
+        # Perform analysis on medium stays alone
+        if torch.sum(medium_idx) >= MIN_SIGNIFICANT_FIGURE:
+            regression_results['medium'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][medium_idx], labels=cluster['labels'][task_key][medium_idx], patient_ids=sub_id_tensor[medium_idx])
+            print_length_of_stay_report(regression_results['medium'], cluster_name='Medium Stays')
+        else:
+            print('Medium stays are not statistically significant, skipping regression analysis..')
+
+        # Perform analysis on long stays alone
+        if torch.sum(long_idx) >= MIN_SIGNIFICANT_FIGURE:
+            regression_results['long'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][long_idx], labels=cluster['labels'][task_key][long_idx], patient_ids=sub_id_tensor[long_idx])
+            print_length_of_stay_report(regression_results['long'], cluster_name='Long Stays')
+        else:
+            print('Long stays are not statistically significant, skipping regression analysis..')
+
+        # Perform analysis on early time samples alone
+        if torch.sum(early_idx) >= MIN_SIGNIFICANT_FIGURE:
+            regression_results['early'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][early_idx], labels=cluster['labels'][task_key][early_idx], patient_ids=sub_id_tensor[early_idx])
+            print_length_of_stay_report(regression_results['early'], cluster_name='Early Stays')
+        else:
+            print('Early stays are not statistically significant, skipping regression analysis..')
+
+        # Perform analysis on late time samples alone
+        if torch.sum(late_idx) >= MIN_SIGNIFICANT_FIGURE:
+            regression_results['late'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][late_idx], labels=cluster['labels'][task_key][late_idx], patient_ids=sub_id_tensor[late_idx])
+            print_length_of_stay_report(regression_results['late'], cluster_name='Late Stays')
+        else:
+            print('Late stays are not statistically significant, skipping regression analysis..')
+
+        # Save regression results 
+        if is_internal:
+            dataset_internal_marker = 'internal'
+        else:
+            dataset_internal_marker = 'external'
+            
+        os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
+            
+        with open(os.path.join(args.result_dir, args.dataset, f'regression_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
+            json.dump(regression_results, f, indent=2, default=convert_to_serializable)
             
 if __name__ == '__main__':
     main()

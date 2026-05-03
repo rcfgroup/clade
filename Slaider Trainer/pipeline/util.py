@@ -257,24 +257,6 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
                 right_on='timer', how='inner').reset_index(drop=True)
 
             # Relabeling to keep a realistic display of risks
-            """
-            if (merged['y_m'].iloc[0] == 0) and (merged['init_ews'].iloc[0] >= 7):
-                # High initial risk, then survival: consider mortality initially then recovery 
-                stable = merged['ews'] < 7
-                groups = (stable != stable.shift()).cumsum()                                                        # Time groups with homogeneous condition
-                last_recovery = merged[(stable) & (groups == groups.iloc[-1])]                                      # Exract last recovery group only if it counts directly toward discharge
-                stab_idx = None
-                if not last_recovery.empty:
-                    # Check if last recovery time group contains a 24h continuous period
-                    cond = last_recovery['ews'] < 7
-                    stable_24 = cond.rolling(24, min_periods=24).sum() == 24
-                    if stable_24.any():
-                        stab_idx = stable_24[stable_24].index[0]
-                merged['y_m'] = 1                                                                                   # Initialise labels
-                if stab_idx is not None:
-                    # Switch labels after stabilisation
-                    merged.loc[merged.index > stab_idx, 'y_m'] = 0
-            """
             if (merged['y_m'].iloc[0] == 0) and (merged['arrest'].iloc[0] == 1):
                 # Cardiac arrest happened, then survival: consider deterioration initially then stability
                 stable = merged['ews'] < 5
@@ -770,6 +752,8 @@ def convert_to_serializable(obj):
 
 from math import factorial
 from scipy import stats
+from typing import Dict, Optional, Tuple
+import warnings
 
 def soft_threshold_decision(
     predictions: np.ndarray,
@@ -860,7 +844,7 @@ def autocorrelation_lag1(predictions):
     Developer:
         Samer A. Mohamed
     """
-    if len(predictions) < 2:
+    if len(predictions) < 3:
         return 1.0
     
     # np.corrcoef centres internally, so mean-centring is redundant
@@ -872,109 +856,89 @@ def autocorrelation_lag1(predictions):
     
     return autocorr
 
-def permutation_entropy(predictions, order=3, delay=1, normalize=True):
+def has_excessive_directional_changes(predictions, 
+                                       window_hours=24, 
+                                       max_changes=3, 
+                                       min_change_magnitude=0.3,
+                                       sample_time_hours=1.0):
     """
-    Calculate permutation entropy for chaos detection.
+    Sliding window detector for excessive directional changes in probability trajectories.
     
     Args:
-        predictions: time series array
-        order: embedding dimension (typically 3-7). Lower = fewer samples needed.
-        delay: time delay (usually 1 for evenly sampled data)
-        normalize: if True, return value in [0,1]
+        predictions: array of predicted probabilities (0-1)
+        window_hours: number of hours per window (default 24)
+        max_changes: maximum allowed directional changes per window (default 3)
+        min_change_magnitude: minimum absolute difference to count as a change (default 0.3)
+        sample_time_hours: time between samples (1 hour is the default)
     
     Returns:
-        entropy: 0 = perfectly predictable, 1 = completely random
-
+        bool: True if ANY window exceeds max_changes, False otherwise
+    
     Developer:
         Samer A. Mohamed
     """
+    # Determine window size and time series size
+    window_size = int(window_hours/sample_time_hours)
     n = len(predictions)
-    if n < (order - 1) * delay + 1:
-        return 0.0
-
-    patterns = []
-    for i in range(n - (order - 1) * delay):
-        indices = [i + k * delay for k in range(order)]
-        values = predictions[indices]
-        pattern = tuple(sorted(range(order), key=lambda k: (values[k], k)))
-        patterns.append(pattern)
-
-    _, counts = np.unique(patterns, return_counts=True)
-    probs = counts / len(patterns)
-    entropy = -np.sum(probs * np.log(probs))
-
-    if normalize:
-        max_entropy = np.log(factorial(order))
-        entropy = entropy / max_entropy if max_entropy > 0 else 0.0
-
-    return entropy
-
-def chaos_detection(predictions, 
-                    min_for_entropy=8,
-                    transition_width=3):
-    """
-    Quantifies the magnitude of chaos in ensemble predictions.
+    if n < 3:
+        return False
     
-    Uses permutation entropy for longer series, with smooth blending
-    to ACF-based fallback for very short series.
+    # If series is shorter than window, use the whole series
+    if n < window_size:
+        windows = [predictions]
+    else:
+        # Create list of sliding windows
+        windows = [predictions[i:i+window_size] for i in range(n - window_size + 1)]
+    
+    # Initialize maximum number of changes among all windows to zero
+    max_changes_found = 0
+    
+    # Loop over windows
+    for idx, window in enumerate(windows):
+        diffs = np.diff(window)
+        significant_mask = np.abs(diffs) >= min_change_magnitude # Locate significant differences
+        
+        if np.any(significant_mask):
+            directions = np.where(diffs > 0, 1, -1) # 1 for positive changes and -1 for no change or -ve changes
+            significant_directions = directions[significant_mask] # Directions of significant changes (e.g., 1: positive significant change)
+            changes = np.sum(significant_directions[:-1] != significant_directions[1:])
+        else:
+            changes = 0
+        
+        if changes > max_changes_found:
+            max_changes_found = changes
+    
+    return max_changes_found > max_changes
+
+def chaos_detection(predictions,
+                    window_hours=24, 
+                    max_changes=3, 
+                    min_change_magnitude=0.3,
+                    sample_time_hours=1.0):
+    """
+    Quantifies the magnitude of clinical chaos in ensemble predictions.
+    
+    Uses autocorrelation lag and number of significant directional changes in predictions with a specific window.
     
     Args:
         predictions: time series array (values typically in [0,1])
-        min_for_entropy: minimum number of samples for full entropy method
-        transition_width: number of samples over which to blend methods
+        window_hours: number of hours per window (default 24)
+        max_changes: maximum allowed directional changes per window (default 3)
+        min_change_magnitude: minimum absolute difference to count as a change (default 0.3)
+        sample_time_hours: time between samples (1 hour is the default)
     
     Returns:
-        chaos_score (float): 0 = non-chaotic (predictable), 1 = chaotic (random)
+        chaos_status (bool): False = non-chaotic (predictable), True = chaotic (random)
     
     Developer:
         Samer A. Mohamed
     """
-    n = len(predictions)
-    transition_width = min(transition_width, min_for_entropy - 1)
     
-    # Very short series: cannot detect chaos meaningfully
-    if n < 3:
-        return 0.0
-    
-    # Compute ACF-based fallback score (always, for blending)
-    acf = autocorrelation_lag1(predictions)
-    # Map ACF from [-1,1] to [0,1] where 0 = predictable, 1 = chaotic
-    # acf = 1 → perfect predictability → score 0
-    # acf = -1 → perfect anti-correlation → score 1
-    # acf = 0 → uncorrelated → score 0.5
-    fallback_score = (1 - acf) / 2
-    
-    # Determine order based on series length (with documentation)
-    # order 3: needs >=3 samples, max 6 patterns (good for n < 15)
-    # order 4: needs >=4 samples, max 24 patterns (good for 15 ≤ n < 50)
-    # order 5: needs >=5 samples, max 120 patterns (good for n ≥ 50)
-    if n >= 50:
-        order = 5
-    elif n >= 15:
-        order = 4
-    else:
-        order = 3
-    
-    # Smooth blending between fallback and entropy
-    transition_start = min_for_entropy - transition_width
-    transition_end = min_for_entropy
-
-    # Compute entropy score
-    if n > transition_start:
-        entropy_score = permutation_entropy(predictions, order=order)
-    
-    if n <= transition_start:
-        # Very short series: use only fallback
-        chaos_score = fallback_score
-    elif n >= transition_end:
-        # Long enough series: use only entropy
-        chaos_score = entropy_score
-    else:
-        # Transition zone: blend between the two
-        blend = (n - transition_start) / transition_width
-        chaos_score = (1 - blend) * fallback_score + blend * entropy_score
-    
-    return chaos_score
+    return (autocorrelation_lag1(predictions) < 0.3) or has_excessive_directional_changes(predictions, 
+                    window_hours=window_hours, 
+                    max_changes=max_changes, 
+                    min_change_magnitude=min_change_magnitude,
+                    sample_time_hours=sample_time_hours)
 
 def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
     """
@@ -1004,6 +968,48 @@ def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
         'sensitivity': {'estimate': sensitivity, 'ci_lower': sensitivity - z * sens_se, 'ci_upper': sensitivity + z * sens_se, 'n': n_pos}
     }
 
+def rubin_combine(estimates, variances):
+    """
+    Implements Rubin's rules to combine metrics from samples with readmissions into a single
+    reliable estimate.
+
+    Args:
+        estimates (np array): Samples' estimates
+        variances (np array): Samples' variances
+
+    Returns:
+        mean and CI's
+
+    Developer:
+        Samer A. Mohamed
+    """
+    # Remove NaN entries (e.g., subsamples with no positive cases)
+    valid_mask = ~(np.isnan(estimates) | np.isnan(variances))
+    estimates = estimates[valid_mask]
+    variances = variances[valid_mask]
+    J = len(estimates)
+    
+    if J < 2:
+        return np.nan, np.nan, np.nan, 0
+    
+    s_bar = np.mean(estimates)
+    W = np.mean(variances)
+    B = np.var(estimates, ddof=1)
+    
+    V_total = W + (1 + 1/J) * B
+    
+    if B > 0:
+        v = (J - 1) * (1 + W / ((1 + 1/J) * B))**2
+    else:
+        v = J - 1
+    
+    v = max(v, 0.1)  # Prevent degenerate cases
+    t = stats.t.ppf(0.975, v)
+    
+    ci_lower = s_bar - t * np.sqrt(V_total)
+    ci_upper = s_bar + t * np.sqrt(V_total)
+    
+    return s_bar, ci_lower, ci_upper, v
 
 def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, n_subsamples=100):
     """
@@ -1065,36 +1071,6 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         spec_estimates.append(spec)
         sens_variances.append(sens_var)
         spec_variances.append(spec_var)
-    
-    # Rubin's rules for each metric
-    def rubin_combine(estimates, variances):
-        # Remove NaN entries (e.g., subsamples with no positive cases)
-        valid_mask = ~(np.isnan(estimates) | np.isnan(variances))
-        estimates = estimates[valid_mask]
-        variances = variances[valid_mask]
-        J = len(estimates)
-        
-        if J < 2:
-            return np.nan, np.nan, np.nan, 0
-        
-        s_bar = np.mean(estimates)
-        W = np.mean(variances)
-        B = np.var(estimates, ddof=1)
-        
-        V_total = W + (1 + 1/J) * B
-        
-        if B > 0:
-            v = (J - 1) * (1 + W / ((1 + 1/J) * B))**2
-        else:
-            v = J - 1
-        
-        v = max(v, 0.1)  # Prevent degenerate cases
-        t = stats.t.ppf(0.975, v)
-        
-        ci_lower = s_bar - t * np.sqrt(V_total)
-        ci_upper = s_bar + t * np.sqrt(V_total)
-        
-        return s_bar, ci_lower, ci_upper, v
     
     return {
         'sensitivity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
@@ -1649,13 +1625,20 @@ def compute_length_of_stay_metrics(predictions, labels, patient_ids,
     }
 
 
-def print_length_of_stay_report(metrics, decimals=2):
+def print_length_of_stay_report(metrics, cluster_name='All Stays', decimals=2):
     """
     Pretty-print the length-of-stay metrics report.
     
     Args:
         metrics: Output from compute_length_of_stay_metrics
+        cluster_name (str): Name of the cluster
         decimals: Number of decimal places for output
+
+    Returns:
+        N/A
+
+    Developer:
+        Samer A. Mohamed
     """
     if 'error' in metrics:
         print(f"ERROR: {metrics['error']}")
@@ -1664,7 +1647,7 @@ def print_length_of_stay_report(metrics, decimals=2):
     fmt = f"{{:.{decimals}f}}"
     
     print("=" * 70)
-    print("LENGTH-OF-STAY PREDICTION METRICS")
+    print(f"LENGTH-OF-STAY PREDICTION METRICS For {cluster_name}")
     print("=" * 70)
     print(f"\nDataset: {metrics['n_predictions']} predictions from {metrics['n_patients']} patients")
     print(f"Clinical horizon: {metrics['clinical_horizon_hours']:.0f} hours")
