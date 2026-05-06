@@ -1033,6 +1033,8 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         task_agg_pass = task_agg_pass.numpy()
     if torch.is_tensor(task_agg_labels):
         task_agg_labels = task_agg_labels.numpy()
+    if torch.is_tensor(patient_ids):
+        patient_ids = patient_ids.numpy()
     
     unique_patients = np.unique(patient_ids)
     

@@ -238,7 +238,8 @@ def main():
 
     # Sample size check
     MIN_SIGNIFICANT_FIGURE = 2000
-    if cluster['stats']['outcome']['subjects']['count'] < MIN_SIGNIFICANT_FIGURE or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < 200):
+    MIN_SIGNIFICANT_POSITIVE = 200
+    if cluster['stats']['outcome']['subjects']['count'] < MIN_SIGNIFICANT_FIGURE or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < MIN_SIGNIFICANT_POSITIVE):
         print('Error: the cluster is not large enough to produce statistically reliable results.')
         sys.exit(1)
 
@@ -625,38 +626,38 @@ def main():
                 # Age subgroups
                 subgroups = {
                     '>=65': {
-                        'mask': cluster['covariates']['age'] >= 65,
-                        'count': torch.sum(cluster['covariates']['age'] >= 65)
+                        'mask': cluster['covariates']['age'] >= 65, # Tensor
+                        'count': torch.sum(cluster['covariates']['age'] >= 65).item() # Int
                     },
                     '<65': {
-                        'mask': cluster['covariates']['age'] < 65,
-                        'count': torch.sum(cluster['covariates']['age'] < 65)
+                        'mask': cluster['covariates']['age'] < 65, # Tensor
+                        'count': torch.sum(cluster['covariates']['age'] < 65).item() # int
                     }
                     }
-                subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']]
-                subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']]
-                subgroups['>=65']['task_agg_patients'] = task_agg_patients[subgroups['>=65']['mask']]
-                subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']]
-                subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']]
-                subgroups['<65']['task_agg_patients'] = task_agg_patients[subgroups['<65']['mask']]
+                subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']] # Tensor
+                subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']] # Tensor
+                subgroups['>=65']['task_agg_patients'] = task_agg_patients[subgroups['>=65']['mask'].numpy()] # Numpy array
+                subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']] # Tensor
+                subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']] # Tensor
+                subgroups['<65']['task_agg_patients'] = task_agg_patients[subgroups['<65']['mask'].numpy()] # Numpy array
             elif covariate == 'gender':
                 # Gender subgroups
                 subgroups = {
                     'male': {
-                        'mask': cluster['covariates']['gender'] == 2,
-                        'count': torch.sum(cluster['covariates']['gender'] == 2)
+                        'mask': cluster['covariates']['gender'] == 2, # Tensor
+                        'count': torch.sum(cluster['covariates']['gender'] == 2).item() # int
                     },
                     'female': {
-                        'mask': cluster['covariates']['gender'] == 1,
-                        'count': torch.sum(cluster['covariates']['gender'] == 1)
+                        'mask': cluster['covariates']['gender'] == 1, # Tensor
+                        'count': torch.sum(cluster['covariates']['gender'] == 1).item() # int
                     }
                     }
-                subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']]
-                subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']]
-                subgroups['male']['task_agg_patients'] = task_agg_patients[subgroups['male']['mask']]
-                subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']]
-                subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']]
-                subgroups['female']['task_agg_patients'] = task_agg_patients[subgroups['female']['mask']]
+                subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']] # Tensor
+                subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']] # Tensor
+                subgroups['male']['task_agg_patients'] = task_agg_patients[subgroups['male']['mask'].numpy()] # Numpy array
+                subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']] # Tensor
+                subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']] # Tensor
+                subgroups['female']['task_agg_patients'] = task_agg_patients[subgroups['female']['mask'].numpy()] # Numpy array
             elif covariate == 'race':
                 # Ethnicity subgroups
                 # Create ethnicity subgroups with minimum acceptable statistical size
@@ -670,19 +671,20 @@ def main():
                 
                 for subgroup_name, subgroup_info in ethnicity_subgroups.items():
                     subgroups[subgroup_name] = {
-                        'mask': subgroup_info['mask'],
-                        'task_agg_pass': task_agg_pass[subgroup_info['mask']],
-                        'task_agg_labels': task_agg_labels[subgroup_info['mask']],
-                        'task_agg_patients': task_agg_patients[subgroup_info['mask']],
-                        'codes': subgroup_info['codes'],  # Original ethnicity codes in this group
-                        'count': subgroup_info['count']
+                        'mask': subgroup_info['mask'], # Tensor
+                        'task_agg_pass': task_agg_pass[subgroup_info['mask']], # Tensor
+                        'task_agg_labels': task_agg_labels[subgroup_info['mask']], # Tensor
+                        'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
+                        'codes': subgroup_info['codes'],  # Original ethnicity codes in this group (list)
+                        'count': subgroup_info['count'] # int
                     }
 
             # Delete statistically insignificant subgroups and determine majority group
             max_count = 0
             group_with_max_count = None
             for subgroup in subgroups.keys():
-                if subgroups[subgroup]['count'] < MIN_SIGNIFICANT_FIGURE:
+                # Subgroup should have at least MIN_SIGNIFICANT_FIGURE patients and MIN_SIGNIFICANT_POSITIVE positive cases
+                if subgroups[subgroup]['count'] < MIN_SIGNIFICANT_FIGURE and torch.sum(subgroups[subgroup]['task_agg_labels']==1).item() < MIN_SIGNIFICANT_POSITIVE:
                     del subgroups[subgroup]
                 elif subgroups[subgroup]['count'] > max_count:
                     max_count = subgroups[subgroup]['count']
@@ -730,7 +732,38 @@ def main():
                                 f"Significance: {difference_status}")
 
                     # Calibration
+                    print("\n" + "="*60)
+                    print(f"{covariate.upper()} SUBGROUPS CALIBRATION RESULTS")
+                    print("="*60)
 
+                    # Individual subgroups
+                    for subgroup in subgroups.keys():
+                        print(f'extracting calibration metrics for {subgroup} group...')
+
+                        # Convert tensors to numpy
+                        all_ids_np = sub_id_tensor.numpy()
+                        all_preds_np = cluster['predictions'].numpy()
+                        all_labels_np = cluster['labels'][task_key].numpy()
+                        all_critical_np = cluster['critical'].numpy()
+
+                        # Associated attributes
+                        unique_subgroup_patients = task_agg_patients[subgroups[subgroup]['mask'].numpy()] # numpy array
+                        associated_idx = np.isin(all_ids_np, unique_subgroup_patients) # numpy array
+                        associated_patients = all_ids_np[associated_idx] # numpy array
+                        associated_predictions = all_preds_np[associated_idx] # numpy array
+                        associated_labels = all_labels_np[associated_idx] # numpy array
+                        associated_criticality = all_critical_np[associated_idx] # numpy array
+
+                        for criticality in [0.0, 1.0]:
+                            # Criticality band
+                            criticality_idx = np.round(associated_criticality) == round(criticality)      
+                        
+                            subgroups[subgroup]['calib_metrics'] = evaluate_calibration(
+                                labels=all_labels_np[criticality_idx],
+                                predictions=all_preds_np[criticality_idx],
+                                patient_ids=associated_patients[criticality_idx],  # Patient IDs for bootstrapping
+                                n_bootstrap=1000
+                            )
                 else:
                     # Regression
                     print("\n" + "="*60)
@@ -740,10 +773,21 @@ def main():
                     # Individual subgroups
                     for subgroup in subgroups.keys():
                         print(f'extracting regression metrics for {subgroup} group...')
-                        associated_patients = task_agg_patients[subgroups[subgroup]['mask']]
-                        associated_idx = np.isin(sub_id_tensor.numpy(), associated_patients)
-                        associated_predictions = cluster['predictions'][associated_idx]
-                        associated_labels = cluster['labels'][associated_idx]
+
+                        # Convert tensors to numpy
+                        all_ids_np = sub_id_tensor.numpy()
+                        all_preds_np = cluster['predictions'].numpy()
+                        all_labels_np = cluster['labels'][task_key].numpy()
+                        all_critical_np = cluster['critical'].numpy()
+
+                        # Associated attributes
+                        unique_subgroup_patients = task_agg_patients[subgroups[subgroup]['mask'].numpy()] # numpy array
+                        associated_idx = np.isin(all_ids_np, unique_subgroup_patients) # numpy array
+                        associated_patients = all_ids_np[associated_idx] # numpy array
+                        associated_predictions = all_preds_np[associated_idx] # numpy array
+                        associated_labels = all_labels_np[associated_idx] # numpy array
+                        associated_criticality = all_critical_np[associated_idx] # numpy array
+                        
                         subgroups[subgroup]['reg_metrics'] = compute_length_of_stay_metrics(predictions=associated_predictions, labels=associated_labels, patient_ids=associated_patients)
                         print_length_of_stay_report(subgroups[subgroup]['reg_metrics'], cluster_name=subgroup)
 
