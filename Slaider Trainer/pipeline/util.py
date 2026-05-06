@@ -1009,7 +1009,7 @@ def rubin_combine(estimates, variances):
     ci_lower = s_bar - t * np.sqrt(V_total)
     ci_upper = s_bar + t * np.sqrt(V_total)
     
-    return s_bar, ci_lower, ci_upper, v
+    return s_bar, np.sqrt(V_total), ci_lower, ci_upper, v
 
 def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, n_subsamples=100):
     """
@@ -1073,9 +1073,9 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         spec_variances.append(spec_var)
     
     return {
-        'sensitivity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
+        'sensitivity': dict(zip(['estimate', 'standard_error', 'ci_lower', 'ci_upper', 'df'], 
                                 rubin_combine(np.array(sens_estimates), np.array(sens_variances)))),
-        'specificity': dict(zip(['estimate', 'ci_lower', 'ci_upper', 'df'], 
+        'specificity': dict(zip(['estimate', 'standard_error', 'ci_lower', 'ci_upper', 'df'], 
                                 rubin_combine(np.array(spec_estimates), np.array(spec_variances))))
     }
 
@@ -1687,3 +1687,117 @@ def print_length_of_stay_report(metrics, cluster_name='All Stays', decimals=2):
     print("• Early predictions (>24h early): Safety concern → risk of premature discharge")
     print("• Late predictions (>24h late): Resource concern → potential bed blocking")
     print("=" * 70)
+
+# ==================== SUBGROUP HELPERS ====================
+
+def create_ethnicity_subgroups(ethnicity_tensor, min_group_size=2000):
+    """
+    Create ethnicity subgroups by merging small categories until each subgroup
+    has at least min_group_size patients (or as large as possible).
+    
+    Args:
+        ethnicity_tensor: Tensor of ethnic codes (e.g., 1,2,3,4,5)
+        min_group_size: Minimum desired subgroup size
+    
+    Returns:
+        dict: Subgroup name -> mask tensor
+        dict: Mapping from original codes to subgroup names
+
+    Developer:
+        Samer A. Mohamed
+    """
+    # Get unique ethnicity codes and their counts
+    unique_codes, counts = torch.unique(ethnicity_tensor, return_counts=True)
+    n_codes = len(unique_codes)
+    
+    # Convert to lists for easier manipulation
+    codes = unique_codes.tolist()
+    counts = counts.tolist()
+    
+    # Create mapping from original code to subgroup name
+    code_to_subgroup = {}
+    
+    # Separate groups that are already large enough
+    large_groups = []
+    small_groups = []
+    
+    for code, count in zip(codes, counts):
+        if count >= min_group_size:
+            large_groups.append((code, count))
+        else:
+            small_groups.append((code, count))
+    
+    # Sort small groups by count (descending) for better merging
+    small_groups.sort(key=lambda x: x[1], reverse=True)
+    
+    # Create subgroups by merging small groups
+    subgroups = {}
+    subgroup_masks = {}
+    
+    # Handle large groups first (keep them separate)
+    for code, count in large_groups:
+        subgroup_name = f"ethnicity_{code}"
+        subgroups[subgroup_name] = {
+            'codes': [code],
+            'count': count,
+            'mask': ethnicity_tensor == code
+        }
+        code_to_subgroup[code] = subgroup_name
+    
+    # Merge small groups
+    if small_groups:
+        merged_codes = []
+        merged_count = 0
+        subgroup_idx = 1
+        
+        for code, count in small_groups:
+            merged_codes.append(code)
+            merged_count += count
+            code_to_subgroup[code] = f"ethnicity_other_{subgroup_idx}"
+            
+            # If we've reached min_group_size, finalize this merged group
+            if merged_count >= min_group_size:
+                # Create mask for this merged group
+                mask = torch.zeros_like(ethnicity_tensor, dtype=torch.bool)
+                for c in merged_codes:
+                    mask = mask | (ethnicity_tensor == c)
+                
+                subgroup_name = f"ethnicity_other_{subgroup_idx}"
+                subgroups[subgroup_name] = {
+                    'codes': merged_codes.copy(),
+                    'count': merged_count,
+                    'mask': mask
+                }
+                
+                # Reset for next group
+                merged_codes = []
+                merged_count = 0
+                subgroup_idx += 1
+        
+        # Handle any remaining small groups (if they don't reach min_group_size)
+        if merged_codes:
+            # Try to add to an existing "other" group or create a final merged group
+            # Option 1: Merge with the last merged group if it exists
+            if subgroup_idx > 1:
+                last_group = f"ethnicity_other_{subgroup_idx - 1}"
+                for c in merged_codes:
+                    subgroups[last_group]['mask'] = subgroups[last_group]['mask'] | (ethnicity_tensor == c)
+                    subgroups[last_group]['codes'].append(c)
+                    subgroups[last_group]['count'] += merged_count
+                    code_to_subgroup[c] = last_group
+            else:
+                # All groups are small - create one combined group
+                mask = torch.zeros_like(ethnicity_tensor, dtype=torch.bool)
+                for c in merged_codes:
+                    mask = mask | (ethnicity_tensor == c)
+                
+                subgroup_name = "ethnicity_other_combined"
+                subgroups[subgroup_name] = {
+                    'codes': merged_codes,
+                    'count': merged_count,
+                    'mask': mask
+                }
+                for c in merged_codes:
+                    code_to_subgroup[c] = subgroup_name
+    
+    return subgroups, code_to_subgroup

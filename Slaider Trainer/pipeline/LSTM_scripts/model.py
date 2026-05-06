@@ -637,7 +637,9 @@ def train_model(train_dataset_path, val_dataset_path, task, feat_collection, max
         model.load_state_dict(best_model_state)
 
     model_meta['history'] = history
-    model_meta['tau'] = float(best_tau) # Add threshold to model metadata
+    
+    if task != 'los':
+        model_meta['tau'] = float(best_tau) # Add threshold to model metadata
     
     return model, model_meta
 

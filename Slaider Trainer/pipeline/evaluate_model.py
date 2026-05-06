@@ -17,7 +17,23 @@ import os
 import sys  
 import torch
 import argparse  
-from util import load_model, postprocess_to_torch_format, keep_count_paths, add_counts, generate_predictions, evaluate_calibration, plot_calibration_curve, soft_threshold_decision, chaos_detection, compute_discrimination_metrics_with_rubin, convert_to_serializable
+from util import (
+    load_model, 
+    postprocess_to_torch_format, 
+    keep_count_paths, 
+    add_counts, 
+    generate_predictions, 
+    evaluate_calibration, 
+    plot_calibration_curve, 
+    soft_threshold_decision, 
+    chaos_detection, 
+    compute_discrimination_metrics_with_rubin, 
+    convert_to_serializable, 
+    get_stay_lengths, 
+    compute_length_of_stay_metrics, 
+    print_length_of_stay_report,
+    create_ethnicity_subgroups
+)
 import numpy as np
 import json
 
@@ -113,6 +129,7 @@ def main():
 
         # Load the torch dataset
         eval_dataset = torch.load(os.path.join(args.post_dataset_dir, args.dataset, file))
+        cluster['covariates'] = {item: None for item in ['morbidity', 'age', 'gender', 'init_ews'] if item in eval_dataset['features']['static'].keys()}
 
         # Evaluation prerequisites check
         if (('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) or ('mortality' not in eval_dataset['metadata']['labels']['names'])) and args.task == 'deterioration':
@@ -200,6 +217,13 @@ def main():
         # Append episode and subject IDs
         cluster['episode_id'].extend(eval_dataset['episode_id'])
         cluster['sub_id'].extend(eval_dataset['sub_id'])
+
+        # Append covariates that exist in the dataset from which the cluster is derived
+        for covariate in cluster['covariates'].keys():
+            if cluster['covariates'][covariate] == None:
+                cluster['covariates'][covariate] = eval_dataset['features']['static'][covariate]
+            else:
+                cluster['covariates'][covariate] = torch.cat([cluster['covariates'][covariate], eval_dataset['features']['static'][covariate]])
         
         # Append episode order (while maintaining the right corresponding increment per split)
         if 'episode_order' not in cluster.keys():
@@ -241,6 +265,10 @@ def main():
         task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
         task_agg_patients = []                                               # Aggregated patient IDs per stay
         order = 0
+
+        # Size check
+        for covariate in cluster['covariates'].keys():
+            assert len(cluster['covariates'][covariate]) == unique_episodes_num, f"Length mismatch: {cluster['covariates'][covariate]} vs {unique_episodes_num}"
         
         # Loop through episodes
         while order < unique_episodes_num:
@@ -291,7 +319,7 @@ def main():
 
                     # Compute pass label for non-critical period
                     if b1 > episode_start:
-                        non_critical_pass = ~chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
+                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
                     else:
                         non_critical_pass = True
 
@@ -339,7 +367,7 @@ def main():
 
                     # Compute pass label for non-critical period
                     if b1 > episode_start:
-                        non_critical_pass = ~chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
+                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
                     else:
                         non_critical_pass = True
 
@@ -354,13 +382,14 @@ def main():
 
         # Compute metrics
         # Use Rubin's rules for within-patient correlation
+        print("\n" + "="*60)
+        print("DISCRIMINATION RESULTS (Rubin's Rules)")
+        print("="*60)
+
         metrics = compute_discrimination_metrics_with_rubin(
             task_agg_pass, task_agg_labels, task_agg_patients, n_subsamples=100
         )
         
-        print("\n" + "="*60)
-        print("DISCRIMINATION RESULTS (Rubin's Rules)")
-        print("="*60)
         print(f"Sensitivity: {metrics['sensitivity']['estimate']:.3f} "
             f"(95% CI: {metrics['sensitivity']['ci_lower']:.3f}–{metrics['sensitivity']['ci_upper']:.3f})")
         print(f"Specificity: {metrics['specificity']['estimate']:.3f} "
@@ -378,7 +407,12 @@ def main():
             'positive_rate': float(task_agg_labels.sum() / len(task_agg_labels))
         }
 
-        with open(os.path.join(args.result_dir, args.dataset, f'discrimination_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
+        if is_internal:
+            dataset_internal_marker = 'internal'
+        else:
+            dataset_internal_marker = 'external'
+
+        with open(os.path.join(args.result_dir, args.dataset, f'discrimination_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
             json.dump(results, f, indent=2, default=convert_to_serializable)
     
     # =============== Computing Calibration Metrics ===============
@@ -479,6 +513,263 @@ def main():
             
         with open(os.path.join(args.result_dir, args.dataset, f'regression_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
             json.dump(regression_results, f, indent=2, default=convert_to_serializable)
+
+    # =============== Inter-cluster Evaluation ===============
+
+    if not is_internal:
+        # Internal and external clusters' result directories
+        internal_data_dir = os.path.join(args.result_dir, model_metadata['training_set_metadata']['dataset_name'])
+        external_data_dir = os.path.join(args.result_dir, args.dataset)
+
+        # Check if internal cluster data is available in the results file to compare against
+        if os.path.isdir(internal_data_dir):
+            # Loop over files in the directory
+            for filename in os.listdir(internal_data_dir):
+                # Discrmination
+                if filename == f"discrimination_internal_{args.model}_{config['ID']}_{args.task}.json":
+                    print('Starting Inter-Cluster Discrimination Analysis..')
+
+                    # Load internal discrimination data
+                    with open(os.path.join(internal_data_dir,filename), 'r') as f:
+                        internal_data = json.load(f)
+
+                    # Load current external discrimination data
+                    external_file = f"discrimination_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json"
+                    with open(os.path.join(external_data_dir, external_file), 'r') as f:
+                        external_data = json.load(f)
+                    external_data['intercluster'] = {
+                        'sensitivity': {},
+                        'specificity': {}
+                    }
+
+                    print("\n" + "="*60)
+                    print("Inter-Cluster DISCRIMINATION RESULTS")
+                    print("="*60)
+
+                    # Calculate inter-cluster discrimination metrics
+                    for disc_key in external_data['intercluster'].keys():
+                        external_data['intercluster'][disc_key]['estimate'] = internal_data['metrics'][disc_key]['estimate'] - external_data['metrics'][disc_key]['estimate']
+                        
+                        inter_standard_error = np.sqrt(internal_data['metrics'][disc_key]['standard_error']**2 + external_data['metrics'][disc_key]['standard_error']**2)
+                        
+                        external_data['intercluster'][disc_key]['ci_lower'] = external_data['intercluster'][disc_key]['estimate'] - 1.96 * inter_standard_error
+                        external_data['intercluster'][disc_key]['ci_upper'] = external_data['intercluster'][disc_key]['estimate'] + 1.96 * inter_standard_error
+
+                        ci_contains_zero = (external_data['intercluster'][disc_key]['ci_lower'] < 0) and (external_data['intercluster'][disc_key]['ci_upper'] > 0)
+                        difference_status = "Not significant" if ci_contains_zero else "Significant"
+
+                        # Print results
+                        print(f"Difference in {disc_key}: {external_data['intercluster'][disc_key]['estimate']:.3f} "
+                            f"(95% CI: {external_data['intercluster'][disc_key]['ci_lower']:.3f}–{external_data['intercluster'][disc_key]['ci_upper']:.3f}) "
+                            f"Significance: {difference_status}")
+
+                    # Save results
+                    with open(os.path.join(external_data_dir, external_file), 'w') as f:
+                        json.dump(external_data, f, indent=2, default=convert_to_serializable)
+
+                # Regression
+                if filename == f"regression_internal_{args.model}_{config['ID']}_{args.task}.json":
+                    print('Starting Inter-Cluster Regression Analysis..')
+
+                    # Load internal regression data
+                    with open(os.path.join(internal_data_dir,filename), 'r') as f:
+                        internal_data = json.load(f)
+
+                    # Load current external discrimination data
+                    external_file = f"regression_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json"
+                    with open(os.path.join(external_data_dir, external_file), 'r') as f:
+                        external_data = json.load(f)
+
+                    external_data['intercluster'] = {
+                        'mean_signed_error': {},
+                        'mae': {},
+                        'rmse': {},
+                        'mape': {},
+                        'clinical_within_24h': {},
+                        'clinical_early_24h': {},
+                        'clinical_late_24h': {}
+                    }
+
+                    print("\n" + "="*60)
+                    print("Inter-Cluster REGRESSION RESULTS")
+                    print("="*60)
+
+                    # Calculate inter-cluster regression metrics
+                    for reg_key in external_data['intercluster'].keys():
+                        external_data['intercluster'][reg_key]['mean'] = internal_data['cluster']['bootstrap'][reg_key]['mean'] - external_data['cluster']['bootstrap'][reg_key]['mean']
+                        
+                        inter_standard_error = np.sqrt(internal_data['cluster']['bootstrap'][reg_key]['std']**2 + external_data['cluster']['bootstrap'][reg_key]['std']**2)
+                        
+                        external_data['intercluster'][reg_key]['ci_lower'] = external_data['intercluster'][reg_key]['mean'] - 1.96 * inter_standard_error
+                        external_data['intercluster'][reg_key]['ci_upper'] = external_data['intercluster'][reg_key]['mean'] + 1.96 * inter_standard_error
+
+                        ci_contains_zero = (external_data['intercluster'][reg_key]['ci_lower'] < 0) and (external_data['intercluster'][reg_key]['ci_upper'] > 0)
+                        difference_status = "Not significant" if ci_contains_zero else "Significant"
+
+                        # Print results
+                        print(f"Difference in {reg_key}: {external_data['intercluster'][reg_key]['mean']:.3f} "
+                            f"(95% CI: {external_data['intercluster'][reg_key]['ci_lower']:.3f}–{external_data['intercluster'][reg_key]['ci_upper']:.3f}) "
+                            f"Significance: {difference_status}")
+
+                    # Save results
+                    with open(os.path.join(external_data_dir, external_file), 'w') as f:
+                        json.dump(external_data, f, indent=2, default=convert_to_serializable)
+
+    # =============== Sub-Group Analysis ===============
+
+    # Limit sub-group analysis to external datasets
+    if not is_internal:
+        for covariate in cluster['covariates'].keys():
+            # Create subgroups
+            if covariate == 'age':
+                # Age subgroups
+                subgroups = {
+                    '>=65': {
+                        'mask': cluster['covariates']['age'] >= 65,
+                        'count': torch.sum(cluster['covariates']['age'] >= 65)
+                    },
+                    '<65': {
+                        'mask': cluster['covariates']['age'] < 65,
+                        'count': torch.sum(cluster['covariates']['age'] < 65)
+                    }
+                    }
+                subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']]
+                subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']]
+                subgroups['>=65']['task_agg_patients'] = task_agg_patients[subgroups['>=65']['mask']]
+                subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']]
+                subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']]
+                subgroups['<65']['task_agg_patients'] = task_agg_patients[subgroups['<65']['mask']]
+            elif covariate == 'gender':
+                # Gender subgroups
+                subgroups = {
+                    'male': {
+                        'mask': cluster['covariates']['gender'] == 2,
+                        'count': torch.sum(cluster['covariates']['gender'] == 2)
+                    },
+                    'female': {
+                        'mask': cluster['covariates']['gender'] == 1,
+                        'count': torch.sum(cluster['covariates']['gender'] == 1)
+                    }
+                    }
+                subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']]
+                subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']]
+                subgroups['male']['task_agg_patients'] = task_agg_patients[subgroups['male']['mask']]
+                subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']]
+                subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']]
+                subgroups['female']['task_agg_patients'] = task_agg_patients[subgroups['female']['mask']]
+            elif covariate == 'race':
+                # Ethnicity subgroups
+                # Create ethnicity subgroups with minimum acceptable statistical size
+                ethnicity_subgroups, ethnicity_mapping = create_ethnicity_subgroups(
+                    cluster['covariates']['race'], 
+                    min_group_size=MIN_SIGNIFICANT_FIGURE
+                )
+                
+                # Store in subgroups
+                subgroups = {}
+                
+                for subgroup_name, subgroup_info in ethnicity_subgroups.items():
+                    subgroups[subgroup_name] = {
+                        'mask': subgroup_info['mask'],
+                        'task_agg_pass': task_agg_pass[subgroup_info['mask']],
+                        'task_agg_labels': task_agg_labels[subgroup_info['mask']],
+                        'task_agg_patients': task_agg_patients[subgroup_info['mask']],
+                        'codes': subgroup_info['codes'],  # Original ethnicity codes in this group
+                        'count': subgroup_info['count']
+                    }
+
+            # Delete statistically insignificant subgroups and determine majority group
+            max_count = 0
+            group_with_max_count = None
+            for subgroup in subgroups.keys():
+                if subgroups[subgroup]['count'] < MIN_SIGNIFICANT_FIGURE:
+                    del subgroups[subgroup]
+                elif subgroups[subgroup]['count'] > max_count:
+                    max_count = subgroups[subgroup]['count']
+                    group_with_max_count = subgroup
+
+            # Proceed with analysis only if there are at least two subgroups
+            if len(subgroups.keys()) > 1:
+
+                # Print which race codes belong to which subgroups in case of merging
+                if covariate == 'race':
+                    print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
+
+                # Discrimination and calibration tasks    
+                if args.task != 'los':
+                    # Discrimination
+                    print("\n" + "="*60)
+                    print(f"{covariate.upper()} SUBGROUPS DISCRIMINATION RESULTS")
+                    print("="*60)
+
+                    # Individual subgroups
+                    for subgroup in subgroups.keys():
+                        print(f'extracting discrimination metrics for {subgroup} group...')
+                        subgroups[subgroup]['disc_metrics'] = compute_discrimination_metrics_with_rubin(
+                            subgroups[subgroup]['task_agg_pass'], subgroups[subgroup]['task_agg_labels'], subgroups[subgroup]['task_agg_patients'], n_subsamples=100
+                        )
+
+                    # Comparison of current subgroup with majority group
+                    for subgroup in subgroups.keys():
+                        for metric in subgroups[subgroup]['disc_metrics'].keys():
+                            diff_standard_error = np.sqrt(subgroups[group_with_max_count]['disc_metrics'][metric]['standard_error']**2 + subgroups[subgroup]['disc_metrics'][metric]['standard_error']**2)
+                            subgroups[subgroup]['inter_group_disc_metrics'] = {
+                                metric: {
+                                    'mean': subgroups[group_with_max_count]['disc_metrics'][metric]['estimate'] - subgroups[subgroup]['disc_metrics'][metric]['estimate'],
+                                    'ci_lower': subgroups[group_with_max_count]['disc_metrics'][metric]['estimate'] - subgroups[subgroup]['disc_metrics'][metric]['estimate'] - 1.96 * diff_standard_error,
+                                    'ci_upper': subgroups[group_with_max_count]['disc_metrics'][metric]['estimate'] - subgroups[subgroup]['disc_metrics'][metric]['estimate'] + 1.96 * diff_standard_error
+                                }
+                            }
+
+                            ci_contains_zero = (subgroups[subgroup]['inter_group_disc_metrics'][metric]['ci_lower'] < 0) and (subgroups[subgroup]['inter_group_disc_metrics'][metric]['ci_upper'] > 0)
+                            difference_status = "Not significant" if ci_contains_zero else "Significant"
+
+                            # Print results
+                            print(f"Difference in {covariate} between {group_with_max_count} and {subgroup}: {subgroups[subgroup]['inter_group_disc_metrics'][metric]['mean']:.3f} "
+                                f"(95% CI: {subgroups[subgroup]['inter_group_disc_metrics'][metric]['ci_lower']:.3f}–{subgroups[subgroup]['inter_group_disc_metrics'][metric]['ci_upper']:.3f}) "
+                                f"Significance: {difference_status}")
+
+                    # Calibration
+
+                else:
+                    # Regression
+                    print("\n" + "="*60)
+                    print(f"{covariate.upper()} SUBGROUPS REGRESSION RESULTS")
+                    print("="*60)
+
+                    # Individual subgroups
+                    for subgroup in subgroups.keys():
+                        print(f'extracting regression metrics for {subgroup} group...')
+                        associated_patients = task_agg_patients[subgroups[subgroup]['mask']]
+                        associated_idx = np.isin(sub_id_tensor.numpy(), associated_patients)
+                        associated_predictions = cluster['predictions'][associated_idx]
+                        associated_labels = cluster['labels'][associated_idx]
+                        subgroups[subgroup]['reg_metrics'] = compute_length_of_stay_metrics(predictions=associated_predictions, labels=associated_labels, patient_ids=associated_patients)
+                        print_length_of_stay_report(subgroups[subgroup]['reg_metrics'], cluster_name=subgroup)
+
+                    # Comparison of current subgroup with majority group
+                    for subgroup in subgroups.keys():
+                        for metric in subgroups[subgroup]['reg_metrics']['bootstrap'].keys():
+                            minority = subgroups[subgroup]['reg_metrics']['bootstrap'][metric]
+                            majority = subgroups[group_with_max_count]['reg_metrics']['bootstrap'][metric]
+                            diff_standard_error = np.sqrt(majority['std']**2 + minority['std']**2)
+                            subgroups[subgroup]['inter_group_reg_metrics'] = {
+                                metric: {
+                                    'mean': majority['mean'] - minority['mean'],
+                                    'ci_lower': majority['mean'] - minority['mean'] - 1.96 * diff_standard_error,
+                                    'ci_upper': majority['mean'] - minority['mean'] + 1.96 * diff_standard_error
+                                }
+                            }
+
+                            ci_contains_zero = (subgroups[subgroup]['inter_group_reg_metrics'][metric]['ci_lower'] < 0) and (subgroups[subgroup]['inter_group_reg_metrics'][metric]['ci_upper'] > 0)
+                            difference_status = "Not significant" if ci_contains_zero else "Significant"
+
+                            # Print results
+                            print(f"Difference in {covariate} between {group_with_max_count} and {subgroup}: {subgroups[subgroup]['inter_group_reg_metrics'][metric]['mean']:.3f} "
+                                f"(95% CI: {subgroups[subgroup]['inter_group_reg_metrics'][metric]['ci_lower']:.3f}–{subgroups[subgroup]['inter_group_reg_metrics'][metric]['ci_upper']:.3f}) "
+                                f"Significance: {difference_status}")
+            else:
+                print(f'{covariate} analysis is not possible because less than two subgroups have significant distributions.')
             
 if __name__ == '__main__':
     main()
