@@ -1011,15 +1011,18 @@ def rubin_combine(estimates, variances):
     
     return s_bar, np.sqrt(V_total), ci_lower, ci_upper, v
 
-def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, n_subsamples=100):
+def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, 
+    weights=None, n_subsamples=100):
     """
     Compute sensitivity, specificity, precision using Rubin's rules
-    to account for within-patient correlation (multiple stays per patient).
+    to account for within-patient correlation (multiple stays per patient)
+    with IPW weighting for fairness across subgroups (if needed).
 
     Args:
         task_agg_pass (torch tensor): Aggregated stay predictions
         task_agg_labels (torch tensor): Aggregated stay labels
         patient_ids (np array): ID numbers associated with patients
+        weights (np array): Pre-computed IPW weights for each stay
         n_subsamples (int): The number of subsamples for the rubin analysis
 
     Returns:
@@ -1035,6 +1038,16 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         task_agg_labels = task_agg_labels.numpy()
     if torch.is_tensor(patient_ids):
         patient_ids = patient_ids.numpy()
+
+    # Initialize weights if they aren't given
+    if weights is None:
+        weights = np.ones_like(task_agg_labels)
+
+    if torch.is_tensor(weights):
+        weights = weights.numpy()
+
+    weight_mean = weights.mean()
+    weights = weights / weight_mean
     
     unique_patients = np.unique(patient_ids)
     
@@ -1054,20 +1067,21 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         
         subsample_pass = task_agg_pass[selected]
         subsample_labels = task_agg_labels[selected]
+        subsample_weights = weights[selected]
         
         # Compute metrics for this subsample
-        tp = ((subsample_pass == 1) & (subsample_labels == 1)).sum()
-        tn = ((subsample_pass == 0) & (subsample_labels == 0)).sum()
+        tp = ((subsample_pass == 1) & (subsample_labels == 1)).dot(subsample_weights)
+        tn = ((subsample_pass == 0) & (subsample_labels == 0)).dot(subsample_weights)
         
-        n_pos = (subsample_labels == 1).sum()
-        n_neg = (subsample_labels == 0).sum()
+        pos_weighted = subsample_weights[subsample_labels == 1].sum()
+        neg_weighted = subsample_weights[subsample_labels == 0].sum()
         
-        sens = tp / n_pos if n_pos > 0 else np.nan
-        spec = tn / n_neg if n_neg > 0 else np.nan
+        sens = tp / pos_weighted if pos_weighted > 0 else np.nan
+        spec = tn / neg_weighted if neg_weighted > 0 else np.nan
         
-        # Variance for this subsample (using your formula: s_hat * (1 - s_hat) / N)
-        sens_var = sens * (1 - sens) / n_pos if n_pos > 0 else np.nan
-        spec_var = spec * (1 - spec) / n_neg if n_neg > 0 else np.nan
+        # Weighted variance for this subsample (using the formula: s_hat * (1 - s_hat) / N)
+        sens_var = sens * (1 - sens) / pos_weighted if pos_weighted > 0 else np.nan
+        spec_var = spec * (1 - spec) / neg_weighted if neg_weighted > 0 else np.nan
         
         sens_estimates.append(sens)
         spec_estimates.append(spec)
@@ -1092,13 +1106,14 @@ from sklearn.calibration import calibration_curve
 import statsmodels.api as sm
 import matplotlib.pyplot as plt
 
-def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_width'):
+def compute_calibration_metrics(predictions, labels, weights=None, n_bins=10, method='equal_width'):
     """
     Compute calibration metrics including ECE, MCE, weighted_rmse_calibration, and reliability curve data.
     
     Args:
         predictions (np.ndarray): Predicted probabilities (0-1)
         labels (np.ndarray): Binary ground truth (0/1)
+        weights (np.ndarray): Optional IPW weights for each sample
         n_bins (int): Number of bins for calibration estimation
         method (str): 'equal_width' (probability bins) or 'equal_frequency' (sample count bins)
     
@@ -1113,6 +1128,15 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
         predictions = predictions.numpy()
     if torch.is_tensor(labels):
         labels = labels.numpy()
+    if weights is not None and torch.is_tensor(weights):
+        weights = weights.numpy()
+
+    # Default weights if not provided
+    if weights is None:
+        weights = np.ones_like(predictions)
+
+    # Normalize weights (preserve effective sample size)
+    weights = weights / weights.mean()
     
     # Create bins based on method
     if method == 'equal_frequency':
@@ -1128,13 +1152,14 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     bin_indices = np.digitize(predictions, bin_edges) - 1
     bin_indices = np.clip(bin_indices, 0, n_bins - 1)
     
-    # Compute calibration per bin
+    # Compute calibration per bin (weighted)
     bin_stats = []
     for i in range(n_bins):
         mask = bin_indices == i
         if mask.sum() == 0:
             bin_stats.append({
                 'n_samples': 0,
+                'total_weight': 0,
                 'pred_mean': 0,
                 'true_mean': 0,
                 'lower': 0,
@@ -1144,21 +1169,25 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
         
         pred_bin = predictions[mask]
         label_bin = labels[mask]
-        n = len(pred_bin)
-        pred_mean = pred_bin.mean()
-        true_mean = label_bin.mean()
+        weight_bin = weights[mask]
+
+        total_weight = weight_bin.sum()
+        pred_mean = np.sum(weight_bin * pred_bin) / total_weight
+        true_mean = np.sum(weight_bin * label_bin) / total_weight
+        n_effective = total_weight  # Effective sample size after weighting
         
-        # Binomial confidence interval (Wilson score)
+        # Binomial confidence interval (Wilson score) using effective sample size
         z = 1.96  # 95% confidence
         p_hat = true_mean
-        if n > 0:
-            lower = (p_hat + z*z/(2*n) - z * np.sqrt((p_hat*(1-p_hat) + z*z/(4*n))/n)) / (1 + z*z/n)
-            upper = (p_hat + z*z/(2*n) + z * np.sqrt((p_hat*(1-p_hat) + z*z/(4*n))/n)) / (1 + z*z/n)
+        if n_effective > 0:
+            lower = (p_hat + z*z/(2*n_effective) - z * np.sqrt((p_hat*(1-p_hat) + z*z/(4*n_effective))/n_effective)) / (1 + z*z/n_effective)
+            upper = (p_hat + z*z/(2*n_effective) + z * np.sqrt((p_hat*(1-p_hat) + z*z/(4*n_effective))/n_effective)) / (1 + z*z/n_effective)
         else:
             lower, upper = 0, 0
         
         bin_stats.append({
-            'n_samples': n,
+            'n_samples': mask.sum(),
+            'total_weight': total_weight,
             'pred_mean': pred_mean,
             'true_mean': true_mean,
             'lower': lower,
@@ -1168,10 +1197,10 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     # Compute calibration errors
     bin_pred_means = np.array([b['pred_mean'] for b in bin_stats])
     bin_true_means = np.array([b['true_mean'] for b in bin_stats])
-    bin_weights = np.array([b['n_samples'] for b in bin_stats]) / len(predictions)
+    bin_weights = np.array([b['total_weight'] for b in bin_stats]) / weights.sum()
     
     # ECE: Expected Calibration Error (weighted average)
-    non_empty_mask = np.array([b['n_samples'] > 0 for b in bin_stats])
+    non_empty_mask = np.array([b['total_weight'] > 0 for b in bin_stats])
     ece = np.sum(bin_weights[non_empty_mask] * np.abs(
         bin_pred_means[non_empty_mask] - bin_true_means[non_empty_mask]
     ))
@@ -1185,63 +1214,67 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     # Weighted RMSE of calibration error
     weighted_rmse = np.sqrt(np.sum(bin_weights * (bin_pred_means - bin_true_means)**2))
     
-    # Brier Score
-    brier = np.mean((predictions - labels) ** 2)
+    # Weighted Brier Score
+    brier = np.sum(weights * (predictions - labels)**2) / weights.sum()
     
-    # Calibration slope and intercept (calibration-in-the-large)
+    # Weighted calibration slope and intercept
     predictions_clipped = np.clip(predictions, 1e-10, 1 - 1e-10)
     logit_preds = np.log(predictions_clipped / (1 - predictions_clipped))
     
-    # Fit logistic regression
+    # Weighted logistic regression
     X = sm.add_constant(logit_preds)
-    model = sm.Logit(labels, X).fit(disp=0)
+    model = sm.GLM(
+        labels, X,
+        family=sm.families.Binomial(),
+        var_weights=weights
+    ).fit(disp=0)
     
     calibration_slope = model.params[1]
     calibration_intercept = model.params[0]
     calibration_slope_pvalue = model.pvalues[1]
     calibration_intercept_pvalue = model.pvalues[0]
     
-    # Hosmer-Lemeshow test
+    # Weighted Hosmer-Lemeshow test
     n_groups = 10
     hl_order = np.argsort(predictions)
     labels_sorted = labels[hl_order]
     predictions_sorted = predictions[hl_order]
+    weights_sorted = weights[hl_order]
     
     group_size = len(predictions) // n_groups
     observed = []
     expected = []
     group_pred_means = []
-    group_sizes = []
+    group_total_weights = []
     
     for i in range(n_groups):
         start = i * group_size
         end = (i + 1) * group_size if i < n_groups - 1 else len(predictions)
         group_labels = labels_sorted[start:end]
         group_preds = predictions_sorted[start:end]
+        group_weights = weights_sorted[start:end]
         
-        n_g = len(group_labels)
-        p_bar = group_preds.mean()
+        total_weight = group_weights.sum()
+        p_bar = np.sum(group_weights * group_preds) / total_weight
         
-        observed.append(np.sum(group_labels))
-        expected.append(np.sum(group_preds))
+        observed.append(np.sum(group_weights * group_labels))
+        expected.append(np.sum(group_weights * group_preds))
         group_pred_means.append(p_bar)
-        group_sizes.append(n_g)
+        group_total_weights.append(total_weight)
     
     observed = np.array(observed)
     expected = np.array(expected)
     group_pred_means = np.array(group_pred_means)
-    group_sizes = np.array(group_sizes)
+    group_total_weights = np.array(group_total_weights)
 
-    denom = group_sizes * group_pred_means * (1 - group_pred_means)
+    denom = group_total_weights * group_pred_means * (1 - group_pred_means)
     valid = denom > 0
     hl_stat = np.sum((observed[valid] - expected[valid])**2 / denom[valid])
     hl_pvalue = 1 - chi2.cdf(hl_stat, n_groups - 2)
     
-    # Spiegelhalter's z-test
-    p = predictions
-    y = labels
-    numerator = np.sum((p - y) * (1 - 2 * p))
-    denominator = np.sqrt(np.sum(p * (1 - p) * (1 - 2 * p)**2))
+    # Weighted Spiegelhalter's z-test
+    numerator = np.sum(weights * (predictions - labels) * (1 - 2 * predictions))
+    denominator = np.sqrt(np.sum(weights * predictions * (1 - predictions) * (1 - 2 * predictions)**2))
     spiegelhalter_z = numerator / denominator
     spiegelhalter_pvalue = 2 * (1 - stats.norm.cdf(np.abs(spiegelhalter_z)))
     
@@ -1263,7 +1296,7 @@ def compute_calibration_metrics(predictions, labels, n_bins=10, method='equal_wi
     }
 
 
-def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=1000, n_bins=10, random_seed=42):
+def bootstrap_calibration_metrics(predictions, patient_ids, labels, weights=None, n_bootstrap=1000, n_bins=10, random_seed=42):
     """
     Bootstrap calibration metrics at the patient level to account for within-patient correlation.
     
@@ -1271,6 +1304,7 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
         predictions (np.ndarray): Predicted probabilities per sample
         patient_ids (np.ndarray): Patient IDs for each sample (same length as predictions)
         labels (np.ndarray): Ground truth labels per sample
+        weights (np.ndarray): Optional IPW weights for each sample
         n_bootstrap (int): Number of bootstrap resamples
         n_bins (int): Number of bins for calibration estimation
         random_seed (int): Seed for reproducibility
@@ -1282,6 +1316,10 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
         Samer A. Mohamed
     """
     np.random.seed(random_seed)
+
+    # Default weights if not provided
+    if weights is None:
+        weights = np.ones_like(predictions)
     
     # Get unique patient IDs
     unique_patients = np.unique(patient_ids)
@@ -1304,6 +1342,7 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
         indices = np.concatenate([patient_index_map[p] for p in bootstrap_patients])
         bootstrap_preds = predictions[indices]
         bootstrap_labels = labels[indices]
+        bootstrap_weights = weights[indices]  # Carry weights with the resampled patients
         
         # Skip if too few samples for calibration
         if len(bootstrap_preds) < 100:
@@ -1311,7 +1350,8 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
         
         # Compute metrics on bootstrap sample
         try:
-            metrics = compute_calibration_metrics(bootstrap_preds, bootstrap_labels, n_bins=n_bins)
+            metrics = compute_calibration_metrics(bootstrap_preds, bootstrap_labels, 
+                                                   weights=bootstrap_weights, n_bins=n_bins)
             bootstrap_results['ece'].append(metrics['ece'])
             bootstrap_results['mce'].append(metrics['mce'])
             bootstrap_results['weighted_rmse_calibration'].append(metrics['weighted_rmse_calibration'])
@@ -1332,7 +1372,7 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, n_bootstrap=
     ci_std = {k: np.std(v) for k, v in bootstrap_results.items() if v}
     
     return {
-        'point_estimates': compute_calibration_metrics(predictions, labels, n_bins=n_bins),
+        'point_estimates': compute_calibration_metrics(predictions, labels, weights=weights, n_bins=n_bins),
         'bootstrap': {
             'ece': {'mean': np.mean(bootstrap_results['ece']), 'std': np.std(bootstrap_results['ece']),
                     'ci_lower': ci_lower['ece'], 'ci_upper': ci_upper['ece']},
@@ -1396,7 +1436,7 @@ def plot_calibration_curve(metrics, save_path=None):
     plt.show()
 
 
-def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000):
+def evaluate_calibration(labels, predictions, patient_ids=None, weights=None, n_bootstrap=1000):
     """
     Main calibration evaluation function integrated with your cluster structure.
     
@@ -1404,6 +1444,7 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
         labels: Your cluster's ground truth labels
         predictions: Per-sample predictions from your model (cluster['output'])
         patient_ids: Patient IDs for bootstrapping (cluster['sub_id'])
+        weights: Optional IPW weights for each sample
         n_bootstrap: Number of bootstrap resamples
     
     Returns:
@@ -1419,6 +1460,10 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
     # Convert predictions to numpy if needed
     if torch.is_tensor(predictions):
         predictions = predictions.numpy()
+
+    # Handle weights
+    if weights is not None and torch.is_tensor(weights):
+        weights = weights.numpy()
     
     # Get patient IDs for bootstrapping (if not provided, use index as proxy)
     if patient_ids is None:
@@ -1430,7 +1475,7 @@ def evaluate_calibration(labels, predictions, patient_ids=None, n_bootstrap=1000
     
     # Compute calibration metrics with bootstrapping
     calibration_results = bootstrap_calibration_metrics(
-        predictions, patient_ids, labels, 
+        predictions, patient_ids, labels, weights=weights,
         n_bootstrap=n_bootstrap, n_bins=10
     )
     
@@ -1491,7 +1536,7 @@ def get_stay_lengths(stay_ids):
     return lengths[stay_ids]
 
 def compute_length_of_stay_metrics(predictions, labels, patient_ids, 
-                                    n_bootstrap=1000, random_seed=42,
+                                    weights=None, n_bootstrap=1000, random_seed=42,
                                     clinical_horizon=24.0):
     """
     Compute length-of-stay prediction metrics with patient-level bootstrapping.
@@ -1505,13 +1550,14 @@ def compute_length_of_stay_metrics(predictions, labels, patient_ids,
         predictions (np.ndarray or torch.Tensor): Predicted remaining LoS (hours)
         labels (np.ndarray or torch.Tensor): Actual remaining LoS (hours)
         patient_ids (np.ndarray): Patient IDs for each prediction (same length)
+        weights (np.ndarray): Pre-computed IPW weights for each prediction
         n_bootstrap (int): Number of bootstrap resamples (default: 1000)
         random_seed (int): Seed for reproducibility (default: 42)
         clinical_horizon (float): Hours threshold for clinical metrics (default: 24)
     
     Returns:
         dict: Dictionary containing:
-            - point_estimates: Metrics computed on full dataset
+            - point_estimates: Weighted metrics computed on full dataset
             - bootstrap: Bootstrap statistics with confidence intervals
             - n_patients: Number of unique patients
             - n_predictions: Total number of predictions
@@ -1526,17 +1572,25 @@ def compute_length_of_stay_metrics(predictions, labels, patient_ids,
         labels = labels.numpy()
     if torch.is_tensor(patient_ids):
         patient_ids = patient_ids.numpy()
-    
+    if weights is None:
+        weights = np.ones_like(labels)
+    if torch.is_tensor(weights):
+        weights = weights.numpy()
+
     np.random.seed(random_seed)
     
     # Remove NaN/inf values if present
-    valid_mask = ~(np.isnan(predictions) | np.isnan(labels) | np.isinf(predictions) | np.isinf(labels))
+    valid_mask = ~(np.isnan(predictions) | np.isnan(labels) | np.isinf(predictions) | np.isinf(labels) | np.isnan(weights) | np.isinf(weights))
     predictions = predictions[valid_mask]
     labels = labels[valid_mask]
     patient_ids = patient_ids[valid_mask]
+    weights = weights[valid_mask]
     
     if len(predictions) == 0:
         raise ValueError("No valid predictions after removing NaN/inf values")
+
+    # Normalize weights to sum to number of samples 
+    weights = weights / weights.mean()  # Preserves effective sample size
     
     # Get unique patients
     unique_patients = np.unique(patient_ids)
@@ -1546,27 +1600,28 @@ def compute_length_of_stay_metrics(predictions, labels, patient_ids,
     patient_index_map = {p: np.where(patient_ids == p)[0] for p in unique_patients}
     
     # Helper function to compute all metrics
-    def compute_metrics(preds, labels_):
+    def compute_metrics(preds, labels_,  weights_):
         errors = preds - labels_
         abs_errors = np.abs(errors)
         squared_errors = errors ** 2
         ape = np.abs(errors / (labels_ + 1e-8)) * 100  # Percentage error, avoid division by zero
-        
-        mse = np.mean(squared_errors)
+
+        total_weight = weights_.sum()
         
         return {
-            'mean_signed_error': np.mean(errors),
-            'mae': np.mean(abs_errors),
-            'rmse': np.sqrt(mse),
-            'mape': np.mean(ape),
-            'clinical_within_24h': np.mean(abs_errors <= clinical_horizon),
-            'clinical_early_24h': np.mean(errors <= -clinical_horizon),  # Predicted early (risk)
-            'clinical_late_24h': np.mean(errors >= clinical_horizon),     # Predicted late (resource)
-            'n_samples': len(preds)
+            'mean_signed_error': np.sum(weights_ * errors) / total_weight,
+            'mae': np.sum(weights_ * abs_errors) / total_weight,
+            'rmse': np.sqrt(np.sum(weights_ * squared_errors) / total_weight),
+            'mape': np.sum(weights_ * ape) / total_weight,
+            'clinical_within_24h': np.sum(weights_ * (abs_errors <= clinical_horizon)) / total_weight,
+            'clinical_early_24h': np.sum(weights_ * (errors <= -clinical_horizon)) / total_weight,
+            'clinical_late_24h': np.sum(weights_ * (errors >= clinical_horizon)) / total_weight,
+            'n_samples': len(preds),
+            'total_weight': total_weight
         }
     
-    # Point estimates on full dataset
-    point_estimates = compute_metrics(predictions, labels)
+    # Weighted point estimates on full dataset
+    point_estimates = compute_metrics(predictions, labels, weights)
     
     # Bootstrap storage
     bootstrap_results = {
@@ -1587,6 +1642,7 @@ def compute_length_of_stay_metrics(predictions, labels, patient_ids,
         indices = np.concatenate([patient_index_map[p] for p in bootstrap_patients])
         bootstrap_preds = predictions[indices]
         bootstrap_labels = labels[indices]
+        bootstrap_weights = weights[indices]
         
         # Skip if too few samples
         if len(bootstrap_preds) < 10:
@@ -1594,7 +1650,7 @@ def compute_length_of_stay_metrics(predictions, labels, patient_ids,
         
         # Compute metrics on bootstrap sample
         try:
-            metrics = compute_metrics(bootstrap_preds, bootstrap_labels)
+            metrics = compute_metrics(bootstrap_preds, bootstrap_labels, bootstrap_weights)
             for key in bootstrap_results.keys():
                 bootstrap_results[key].append(metrics[key])
         except Exception:
@@ -1691,6 +1747,9 @@ def print_length_of_stay_report(metrics, cluster_name='All Stays', decimals=2):
     print("=" * 70)
 
 # ==================== SUBGROUP HELPERS ====================
+
+from sklearn.linear_model import LogisticRegression
+from itertools import combinations
 
 def create_ethnicity_subgroups(ethnicity_tensor, min_group_size=2000):
     """
@@ -1803,3 +1862,269 @@ def create_ethnicity_subgroups(ethnicity_tensor, min_group_size=2000):
                     code_to_subgroup[c] = subgroup_name
     
     return subgroups, code_to_subgroup
+
+def generate_ipw_weights(subgroup_indicator, covariates, truncate_percentile=99):
+    """
+    Generate Inverse Probability Weights (IPW) for subgroup fairness analysis.
+    
+    For each patient, computes:
+        w = P(group=k) / P(group=k | X_p)
+    
+    Where:
+        - P(group=k) is the marginal probability (prevalence) of the subgroup
+        - P(group=k | X_p) is the propensity score from logistic regression
+    
+    Args:
+        subgroup_indicator (np.ndarray): Binary array (0 or 1) indicating subgroup membership
+        covariates (np.ndarray): 2D array of confounding variables (n_patients × n_features)
+        truncate_percentile (float): Percentile threshold for truncation (default: 99)
+    
+    Returns:
+        dict: Contains:
+            - weights (np.ndarray): IPW weights for each patient
+            - truncated (bool): Whether truncation was applied
+            - propensity_scores (np.ndarray): Raw propensity scores
+            - prevalence (float): Marginal probability P(group=1)
+            - truncation_limit (float): Upper bound used for truncation
+    
+    Developer:
+        Samer A. Mohamed
+    """
+    # Input validation
+    if len(subgroup_indicator) != len(covariates):
+        raise ValueError(f"Length mismatch: subgroup_indicator ({len(subgroup_indicator)}) vs covariates ({len(covariates)})")
+    
+    # Get unique groups (should be 0 and 1)
+    unique_groups = np.unique(subgroup_indicator)
+    if not np.array_equal(unique_groups, np.array([0, 1])):
+        raise ValueError(f"Subgroup indicator must contain 0 and 1 only. Found: {unique_groups}")
+    
+    # Calculate marginal probability P(group=1)
+    prevalence = subgroup_indicator.mean()
+    p_group_0 = 1 - prevalence
+    p_group_1 = prevalence
+    
+    # Fit logistic regression to get propensity scores P(group=1 | X)
+    prop_model = LogisticRegression(max_iter=1000, random_state=42)
+    prop_model.fit(covariates, subgroup_indicator)
+    propensity_scores = prop_model.predict_proba(covariates)[:, 1]  # P(group=1 | X)
+    
+    # Calculate inverse probability weights
+    # w = P(group=k) / P(group=k | X)
+    weights = np.where(
+        subgroup_indicator == 1,
+        p_group_1 / propensity_scores,
+        p_group_0 / (1 - propensity_scores)
+    )
+    
+    # Truncate at specified percentile to mitigate extreme values
+    truncation_limit = np.percentile(weights, truncate_percentile)
+    truncated = np.any(weights > truncation_limit)
+    weights = np.minimum(weights, truncation_limit)
+    
+    # Normalize within each subgroup to preserve effective sample size
+    for group in [0, 1]:
+        mask = subgroup_indicator == group
+        if mask.sum() > 0:
+            group_mean = weights[mask].mean()
+            if group_mean > 0:
+                weights[mask] = weights[mask] / group_mean
+            else:
+                # Fallback: uniform weights for this subgroup
+                weights[mask] = 1.0
+    
+    return {
+        'weights': weights,
+        'truncated': truncated,
+        'propensity_scores': propensity_scores,
+        'prevalence': prevalence,
+        'truncation_limit': truncation_limit,
+        'n_patients': len(weights),
+        'n_group_0': (subgroup_indicator == 0).sum(),
+        'n_group_1': (subgroup_indicator == 1).sum()
+    }
+
+def generate_ipw_weights_multigroup(group_indicator, covariates, truncate_percentile=99):
+    """
+    Generate Inverse Probability Weights (IPW) for subgroup fairness analysis
+    with MULTIPLE groups (>2).
+    
+    For each patient belonging to group k:
+        w = P(group = k) / P(group = k | X_p)
+    
+    Args:
+        group_indicator (np.ndarray): Integer array with values 0, 1, 2, ..., K-1
+        covariates (np.ndarray): 2D array of confounding variables (n_patients × n_features)
+        truncate_percentile (float): Percentile threshold for truncation (default: 99)
+    
+    Returns:
+        dict: Contains:
+            - weights (np.ndarray): IPW weights for each patient
+            - truncated (bool): Whether truncation was applied
+            - propensity_scores (np.ndarray): Raw multinomial propensity scores (n_patients × n_groups)
+            - group_prevalences (dict): Marginal probability P(group=k) for each group
+            - truncation_limit (float): Upper bound used for truncation
+    
+    Developer:
+        Samer A. Mohamed
+    """
+    
+    # Input validation
+    if len(group_indicator) != len(covariates):
+        raise ValueError(f"Length mismatch: group_indicator ({len(group_indicator)}) vs covariates ({len(covariates)})")
+    
+    # Get unique groups
+    unique_groups = np.unique(group_indicator)
+    n_groups = len(unique_groups)
+    
+    if n_groups == 2:
+        # Use binary version for efficiency
+        return generate_ipw_weights(group_indicator, covariates, truncate_percentile)
+    
+    # Calculate marginal probabilities P(group = k)
+    n_patients = len(group_indicator)
+    group_prevalences = {k: (group_indicator == k).mean() for k in unique_groups}
+    
+    # Fit multinomial logistic regression to get P(group = k | X)
+    # Note: sklearn's LogisticRegression with multi_class='multinomial' handles >2 classes
+    prop_model = LogisticRegression(max_iter=1000, random_state=42, multi_class='multinomial')
+    prop_model.fit(covariates, group_indicator)
+    
+    # Get propensity scores for all groups (n_patients × n_groups)
+    propensity_scores = prop_model.predict_proba(covariates)  # Shape: (n_patients, n_groups)
+    
+    # Calculate inverse probability weights
+    weights = np.zeros(n_patients)
+    for i, group in enumerate(group_indicator):
+        group_idx = np.where(unique_groups == group)[0][0]  # Find index of this group in unique_groups
+        p_group = group_prevalences[group]
+        p_group_given_X = propensity_scores[i, group_idx]
+        weights[i] = p_group / (p_group_given_X + 1e-8)  # Avoid division by zero
+    
+    # Truncate at specified percentile to mitigate extreme values
+    truncation_limit = np.percentile(weights, truncate_percentile)
+    truncated = np.any(weights > truncation_limit)
+    weights = np.minimum(weights, truncation_limit)
+    
+    # Normalize within each subgroup to preserve effective sample size
+    for group in unique_groups:
+        mask = group_indicator == group
+        if mask.sum() > 0:
+            group_mean = weights[mask].mean()
+            if group_mean > 0:
+                weights[mask] = weights[mask] / group_mean
+            else:
+                weights[mask] = 1.0
+    
+    return {
+        'weights': weights,
+        'truncated': truncated,
+        'propensity_scores': propensity_scores,
+        'group_prevalences': group_prevalences,
+        'unique_groups': unique_groups.tolist(),
+        'n_groups': n_groups,
+        'truncation_limit': truncation_limit,
+        'n_patients': n_patients,
+        'group_counts': {k: (group_indicator == k).sum() for k in unique_groups}
+    }
+
+def check_covariate_balance_multigroup(group_indicator, covariates, covariate_names=None, weights=None, threshold=0.1):
+    """
+    Verify covariate balance between all pairs of subgroups using standardized mean differences (SMD).
+    
+    Args:
+        group_indicator (np.ndarray): Integer array with values 0, 1, 2, ..., K-1
+        covariates (np.ndarray): 2D array of covariates (n_patients × n_features)
+        covariate_names (list): Optional names for each covariate
+        weights (np.ndarray): Optional IPW weights to apply before checking balance
+        threshold (float): SMD threshold for balance (default: 0.1)
+    
+    Returns:
+        dict: Contains:
+            - pairwise_smd_before (dict): SMD for each covariate and each pair before weighting
+            - pairwise_smd_after (dict): SMD after weighting (if weights provided)
+            - balanced (bool): Whether ALL pairwise |SMD| < threshold after weighting
+            - summary_table (pd.DataFrame): Summary of balance metrics
+    
+    Developer:
+        Samer A. Mohamed
+    """
+    
+    unique_groups = np.unique(group_indicator)
+    n_features = covariates.shape[1]
+    
+    if covariate_names is None:
+        covariate_names = [f"Covariate_{i}" for i in range(n_features)]
+    
+    # Helper function to compute SMD between two groups
+    def compute_smd(group0_mask, group1_mask, w=None):
+        """Compute weighted SMD between two groups."""
+        if w is not None:
+            # Normalize weights within each group
+            w0 = w[group0_mask] / (w[group0_mask].mean() + 1e-8)
+            w1 = w[group1_mask] / (w[group1_mask].mean() + 1e-8)
+            
+            weighted_mean0 = np.sum(w0[:, None] * covariates[group0_mask], axis=0) / w0.sum()
+            weighted_mean1 = np.sum(w1[:, None] * covariates[group1_mask], axis=0) / w1.sum()
+            
+            weighted_var0 = np.sum(w0[:, None] * (covariates[group0_mask] - weighted_mean0)**2, axis=0) / w0.sum()
+            weighted_var1 = np.sum(w1[:, None] * (covariates[group1_mask] - weighted_mean1)**2, axis=0) / w1.sum()
+        else:
+            weighted_mean0 = covariates[group0_mask].mean(axis=0)
+            weighted_mean1 = covariates[group1_mask].mean(axis=0)
+            weighted_var0 = covariates[group0_mask].var(axis=0)
+            weighted_var1 = covariates[group1_mask].var(axis=0)
+        
+        pooled_std = np.sqrt((weighted_var0 + weighted_var1) / 2)
+        smd = (weighted_mean1 - weighted_mean0) / (pooled_std + 1e-8)
+        return smd
+    
+    # Compute SMD for each pair of groups
+    pairs = list(combinations(unique_groups, 2))
+    
+    smd_before = {}
+    smd_after = {} if weights is not None else None
+    
+    for pair in pairs:
+        group0_mask = group_indicator == pair[0]
+        group1_mask = group_indicator == pair[1]
+        
+        pair_name = f"{pair[0]} vs {pair[1]}"
+        
+        # Before weighting
+        smd_before[pair_name] = compute_smd(group0_mask, group1_mask, w=None)
+        
+        # After weighting (if weights provided)
+        if weights is not None:
+            smd_after[pair_name] = compute_smd(group0_mask, group1_mask, w=weights)
+    
+    # Check balance (all pairwise SMDs < threshold)
+    if weights is not None:
+        all_smd_values = np.concatenate([list(smd_after[pair].values()) for pair in smd_after.keys()])
+        balanced = np.all(np.abs(all_smd_values) < threshold)
+    else:
+        all_smd_values = np.concatenate([list(smd_before[pair].values()) for pair in smd_before.keys()])
+        balanced = np.all(np.abs(all_smd_values) < threshold)
+    
+    # Create summary table
+    rows = []
+    for pair_name in smd_before.keys():
+        for i, cov_name in enumerate(covariate_names):
+            row = {
+                'Pair': pair_name,
+                'Covariate': cov_name,
+                'SMD_before': smd_before[pair_name][i]
+            }
+            if smd_after is not None:
+                row['SMD_after'] = smd_after[pair_name][i]
+            rows.append(row)
+    
+    summary_table = pd.DataFrame(rows)
+    
+    return {
+        'pairwise_smd_before': smd_before,
+        'pairwise_smd_after': smd_after,
+        'balanced': balanced,
+        'balance_threshold': threshold,
+        'summary_table': summary_table
+    }
