@@ -27,6 +27,7 @@ from util import (
     plot_calibration_curve, 
     soft_threshold_decision, 
     chaos_detection, 
+    sliding_risk_detector,
     compute_discrimination_metrics_with_rubin, 
     convert_to_serializable, 
     get_stay_lengths, 
@@ -276,6 +277,7 @@ def main():
         # Stay-aggregated outcomes, labels and patient ID's
         task_agg_pass = torch.zeros(unique_episodes_num)                     # Initialize all episode discriminative results to fail, until proven otherwise in the analysis
         task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
+        task_agg_chaos = torch.zeros(unique_episodes_num)                    # Aggregated chaos incidents on stay level (when was the model unable to make a reliable decision??)
         task_agg_patients = []                                               # Aggregated patient IDs per stay
         
         # Loop through episodes
@@ -320,7 +322,7 @@ def main():
                         #hours_before_event_2 = 12.0
 
                         # Maximum duration of sustained high risk in survival profiles
-                        max_sustained_high_risk_duration = 24.0 
+                        max_sustained_high_risk_duration = 6.0 
 
                     # Label critical intervention period in the cluster data
                     # Associated bins
@@ -334,17 +336,17 @@ def main():
                     # Consecutive predictions must be correlated with no frequent probability jumps within any 24 hour durations
                     # Otherwise, the model is chaotic
                     if b1 > episode_start:
-                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
+                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy(), sample_time_hours=model_sample_time)
                     else:
                         non_critical_pass = True
 
                     if stay_mortality_outcome:
+                        task_agg_pass[order] = int(critical_pass and non_critical_pass)
+                    else:
                         # Additional rule for survival profiles: No sustained high risk beyond "max_sustained_high_risk_duration" hours anywhere in the stay
                         no_sustained_high_risk = not sliding_risk_detector((cluster['predictions'][bool_idx]).numpy(), bin_num = round(max_sustained_high_risk_duration/model_sample_time),
                             threshold=model_metadata['tau'])
                         task_agg_pass[order] = int(critical_pass and non_critical_pass and no_sustained_high_risk)
-                    else:
-                        task_agg_pass[order] = int(critical_pass and non_critical_pass)
 
                     # For long stays: criticality is set to True only for critical periods (close to discharge or death)
                     task_agg_labels[order] = int(stay_mortality_outcome)
@@ -352,6 +354,8 @@ def main():
 
             elif args.task == 'deterioration':
                 # Deterioration outcome for stay (bool: False->negative, True->positive)
+                # CHANGE nOTE: the idea of deterioration evaluaction is going to sac'd in favor of a unified risk score and evaluation of particular deterioration cases (ventilation, switch to ICU, etc.)
+                # CHANGE nOTE: the old definition of deterioration should be richer (ventilation, switch to ICU, etc.) and more focused on instantaneous deterioration periods
                 stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0
 
                 # Identify stay outcome based on sample outcome and EWS
@@ -397,7 +401,7 @@ def main():
                     if b1 > episode_start:
                         # Consecutive predictions must be correlated with no frequent probability jumps within any 24 hour durations
                         # Otherwise, the model is chaotic
-                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
+                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy(), sample_time_hours=model_sample_time)
                     else:
                         non_critical_pass = True
 
@@ -405,6 +409,9 @@ def main():
                     task_agg_labels[order] = int(stay_deterioration_outcome)
                     cluster['critical'][b1:episode_end] = 1.0
 
+            # Check if the model was chaotic during the stay (rejected from a clinical perspective, can't contribute to FP and FN)
+            task_agg_chaos[order] = int(chaos_detection((cluster['predictions'][bool_idx]).numpy(), sample_time_hours=model_sample_time))
+            
             # Increment order
             order+=1
 
@@ -417,13 +424,17 @@ def main():
         print("="*60)
 
         metrics = compute_discrimination_metrics_with_rubin(
-            task_agg_pass, task_agg_labels, task_agg_patients, n_subsamples=100
+            task_agg_pass, task_agg_labels, task_agg_chaos, task_agg_patients, n_subsamples=100
         )
         
         print(f"Sensitivity: {metrics['sensitivity']['estimate']:.3f} "
             f"(95% CI: {metrics['sensitivity']['ci_lower']:.3f}–{metrics['sensitivity']['ci_upper']:.3f})")
         print(f"Specificity: {metrics['specificity']['estimate']:.3f} "
             f"(95% CI: {metrics['specificity']['ci_lower']:.3f}–{metrics['specificity']['ci_upper']:.3f})")
+        print(f"Rejection Rate: {metrics['rejection_rate']['estimate']:.3f} "
+            f"(95% CI: {metrics['rejection_rate']['ci_lower']:.3f}–{metrics['rejection_rate']['ci_upper']:.3f})")
+        print(f"Precision: {metrics['precision']['estimate']:.3f} "
+            f"(95% CI: {metrics['precision']['ci_lower']:.3f}–{metrics['precision']['ci_upper']:.3f})")
 
         # Save results
         os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)

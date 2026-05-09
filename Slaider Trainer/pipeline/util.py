@@ -959,34 +959,6 @@ def sliding_risk_detector(predictions, bin_num, threshold=0.5):
     # If any window has all bin_num values True, conv will equal bin_num
     return np.any(conv == bin_num)
 
-def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
-    """
-    Compute sensitivity, specificity, precision with Wald CIs.
-    Assumes independent stays (no within-patient correlation) since death occurs only once per patient.
-    """
-    # Convert to numpy
-    if torch.is_tensor(task_agg_pass):
-        task_agg_pass = task_agg_pass.numpy()
-    if torch.is_tensor(task_agg_labels):
-        task_agg_labels = task_agg_labels.numpy()
-    
-    # Confusion matrix counts
-    tp = ((task_agg_pass == 1) & (task_agg_labels == 1)).sum()
-    tn = ((task_agg_pass == 0) & (task_agg_labels == 0)).sum()
-    
-    n_pos = (task_agg_labels == 1).sum()
-    n_neg = (task_agg_labels == 0).sum()
-    
-    sensitivity = tp / n_pos if n_pos > 0 else np.nan
-    
-    # Wald CIs (using your formula)
-    z = 1.96
-    sens_se = np.sqrt(sensitivity * (1 - sensitivity) / n_pos) if n_pos > 0 else np.nan
-    
-    return {
-        'sensitivity': {'estimate': sensitivity, 'ci_lower': sensitivity - z * sens_se, 'ci_upper': sensitivity + z * sens_se, 'n': n_pos}
-    }
-
 def rubin_combine(estimates, variances):
     """
     Implements Rubin's rules to combine metrics from samples with readmissions into a single
@@ -1009,7 +981,7 @@ def rubin_combine(estimates, variances):
     J = len(estimates)
     
     if J < 2:
-        return np.nan, np.nan, np.nan, 0
+        return np.nan, np.nan, np.nan, np.nan, 0
     
     s_bar = np.mean(estimates)
     W = np.mean(variances)
@@ -1030,7 +1002,7 @@ def rubin_combine(estimates, variances):
     
     return s_bar, np.sqrt(V_total), ci_lower, ci_upper, v
 
-def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, patient_ids, 
+def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, task_agg_chaos, patient_ids, 
     weights=None, n_subsamples=100):
     """
     Compute sensitivity, specificity, precision using Rubin's rules
@@ -1040,6 +1012,7 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
     Args:
         task_agg_pass (torch tensor): Aggregated stay predictions
         task_agg_labels (torch tensor): Aggregated stay labels
+        task_agg_chaos (torch tensor): Aggregated chaos incidents (1: chaos, 0: non-chaotic)
         patient_ids (np array): ID numbers associated with patients
         weights (np array): Pre-computed IPW weights for each stay
         n_subsamples (int): The number of subsamples for the rubin analysis
@@ -1055,6 +1028,8 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         task_agg_pass = task_agg_pass.numpy()
     if torch.is_tensor(task_agg_labels):
         task_agg_labels = task_agg_labels.numpy()
+    if torch.is_tensor(task_agg_chaos):
+        task_agg_chaos = task_agg_chaos.numpy()
     if torch.is_tensor(patient_ids):
         patient_ids = patient_ids.numpy()
 
@@ -1073,8 +1048,12 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
     # Store estimates from each subsample
     sens_estimates = []
     spec_estimates = []
+    rej_estimates = []
+    prec_estimates = []
     sens_variances = []
     spec_variances = []
+    rej_variances = []
+    prec_variances = []
 
     # Precompute once: for each patient, get all their indices
     patient_to_indices = {p: np.where(patient_ids == p)[0] for p in unique_patients}
@@ -1086,32 +1065,46 @@ def compute_discrimination_metrics_with_rubin(task_agg_pass, task_agg_labels, pa
         
         subsample_pass = task_agg_pass[selected]
         subsample_labels = task_agg_labels[selected]
+        subsample_chaos = task_agg_chaos[selected]
         subsample_weights = weights[selected]
         
         # Compute metrics for this subsample
         tp = ((subsample_pass == 1) & (subsample_labels == 1)).dot(subsample_weights)
-        tn = ((subsample_pass == 0) & (subsample_labels == 0)).dot(subsample_weights)
+        tn = ((subsample_pass == 1) & (subsample_labels == 0)).dot(subsample_weights)
+        fp = ((subsample_chaos == 0) & (subsample_pass == 0) & (subsample_labels == 0)).dot(subsample_weights)
         
         pos_weighted = subsample_weights[subsample_labels == 1].sum()
         neg_weighted = subsample_weights[subsample_labels == 0].sum()
         
         sens = tp / pos_weighted if pos_weighted > 0 else np.nan
         spec = tn / neg_weighted if neg_weighted > 0 else np.nan
+        rej = ((subsample_chaos == 1).dot(subsample_weights)) / (pos_weighted + neg_weighted) if (pos_weighted + neg_weighted) > 0 else np.nan
+        prec = tp / (tp + fp) if (tp + fp) > 0 else np.nan
         
         # Weighted variance for this subsample (using the formula: s_hat * (1 - s_hat) / N)
         sens_var = sens * (1 - sens) / pos_weighted if pos_weighted > 0 else np.nan
         spec_var = spec * (1 - spec) / neg_weighted if neg_weighted > 0 else np.nan
+        rej_var = rej * (1 - rej) / (pos_weighted + neg_weighted) if (pos_weighted + neg_weighted) > 0 else np.nan
+        prec_var = prec * (1 - prec) / (tp + fp) if (tp + fp) > 0 else np.nan
         
         sens_estimates.append(sens)
         spec_estimates.append(spec)
+        rej_estimates.append(rej)
+        prec_estimates.append(prec)
         sens_variances.append(sens_var)
         spec_variances.append(spec_var)
+        rej_variances.append(rej_var)
+        prec_variances.append(prec_var)
     
     return {
         'sensitivity': dict(zip(['estimate', 'standard_error', 'ci_lower', 'ci_upper', 'df'], 
                                 rubin_combine(np.array(sens_estimates), np.array(sens_variances)))),
         'specificity': dict(zip(['estimate', 'standard_error', 'ci_lower', 'ci_upper', 'df'], 
-                                rubin_combine(np.array(spec_estimates), np.array(spec_variances))))
+                                rubin_combine(np.array(spec_estimates), np.array(spec_variances)))),
+        'rejection_rate': dict(zip(['estimate', 'standard_error', 'ci_lower', 'ci_upper', 'df'], 
+                                rubin_combine(np.array(rej_estimates), np.array(rej_variances)))),
+        'precision': dict(zip(['estimate', 'standard_error', 'ci_lower', 'ci_upper', 'df'], 
+                                rubin_combine(np.array(prec_estimates), np.array(prec_variances))))
     }
 
 # ==================== CALIBRATION METRICS ====================
