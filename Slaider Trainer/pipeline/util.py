@@ -940,6 +940,25 @@ def chaos_detection(predictions,
                     min_change_magnitude=min_change_magnitude,
                     sample_time_hours=sample_time_hours)
 
+def sliding_risk_detector(predictions, bin_num, threshold=0.5):
+    """
+    Sliding a window to check sustained score above threshold.
+    """
+    n = len(predictions)
+    
+    if n < bin_num:
+        return np.all(predictions >= threshold)
+    
+    # Create boolean mask of values above threshold
+    above_threshold = (predictions >= threshold).astype(int)
+    
+    # Convolve with ones to count number of True values in each window
+    # This is equivalent to a sliding sum
+    conv = np.convolve(above_threshold, np.ones(bin_num, dtype=int), mode='valid')
+    
+    # If any window has all bin_num values True, conv will equal bin_num
+    return np.any(conv == bin_num)
+
 def compute_sensitivity_mortality_metrics(task_agg_pass, task_agg_labels):
     """
     Compute sensitivity, specificity, precision with Wald CIs.

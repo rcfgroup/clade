@@ -32,10 +32,13 @@ from util import (
     get_stay_lengths, 
     compute_length_of_stay_metrics, 
     print_length_of_stay_report,
-    create_ethnicity_subgroups
+    create_ethnicity_subgroups,
+    generate_ipw_weights_multigroup,
+    check_covariate_balance_multigroup
 )
 import numpy as np
 import json
+import pandas as pd
 
 def dynamic_progress(current, total, width=50):
     """Print a dynamic progress bar."""
@@ -71,7 +74,7 @@ def main():
         exit(1)  
         
     model, model_metadata, config = load_model(task=args.task, checkpoint_path=model_path) 
-    is_internal = model_metadata['training_set_metadata']['dataset_name'] == args.dataset                                                                                               # Determine internal or external dataset
+    is_internal = model_metadata['training_set_metadata']['dataset_name'] == args.dataset                                                                                               # Determine: internal or external dataset?
     files_to_evaluate = ['test.pt'] if is_internal else ['train.pt', 'val.pt', 'test.pt']
 
     # Check if dataset needs conversion
@@ -94,7 +97,7 @@ def main():
                 f"Missing: {missing_dirs}"
             )
         
-        # Create dataset and convert
+        # Create dataset and convert to torch files
         os.makedirs(dataset_path, exist_ok=True)
         postprocess_to_torch_format(
             dataset=args.dataset, 
@@ -119,8 +122,8 @@ def main():
             'dynamic': {}
         },
         'labels': {},
-        'episode_id': [],
-        'sub_id': []
+        'episode_id': [], # Episode ID's
+        'sub_id': []      # Subject ID's
     }
 
     episode_order_increment = 0
@@ -129,7 +132,9 @@ def main():
 
         # Load the torch dataset
         eval_dataset = torch.load(os.path.join(args.post_dataset_dir, args.dataset, file))
-        cluster['covariates'] = {item: None for item in ['morbidity', 'age', 'gender', 'init_ews'] if item in eval_dataset['features']['static'].keys()}
+
+        # Add cluster covariate variables for subgroup analysis later
+        cluster['covariates'] = {item: None for item in ['morbidity', 'age', 'gender', 'init_ews', 'race'] if item in eval_dataset['features']['static'].keys()} # Subgroup covariates
 
         # Evaluation prerequisites check
         if (('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) or ('mortality' not in eval_dataset['metadata']['labels']['names'])) and args.task == 'deterioration':
@@ -145,7 +150,7 @@ def main():
                 f"Available labels: {eval_dataset['metadata']['labels']['names']}"
             )
 
-        # Mortality definition compatibility check
+        # Mortality definition compatibility check across model and evaluation dataset
         model_post_mortality = model_metadata['training_set_metadata']['post_mortality']
         dataset_post_mortality = eval_dataset['metadata']['post_mortality']
 
@@ -156,7 +161,7 @@ def main():
                 f"Delete torch dataset and rerun to reload the correct dataset or check if the preprocessed task files have the correct mortality label."
             )
 
-        # Feature compatibility check
+        # Feature compatibility check across model and evaluation dataset
         dataset_features = set(
             eval_dataset['metadata']['dynamic_features']['names'] + 
             eval_dataset['metadata']['static_features']['names']
@@ -175,7 +180,7 @@ def main():
                 f"Dataset features: {dataset_features}"
             )
 
-        # Sampling time compatibility check
+        # Sampling time compatibility check across model and evaluation dataset
         model_sample_time = model_metadata['training_set_metadata']['sample_time']
         dataset_sample_time = eval_dataset['metadata']['sample_time']
 
@@ -237,8 +242,8 @@ def main():
     # ============== Overal Cluster Evaluation =================
 
     # Sample size check
-    MIN_SIGNIFICANT_FIGURE = 2000
-    MIN_SIGNIFICANT_POSITIVE = 200
+    MIN_SIGNIFICANT_FIGURE = 2000  # Minimum required number of patients in the cluster
+    MIN_SIGNIFICANT_POSITIVE = 200 # Minimum required number of positive cases in the cluster
     if cluster['stats']['outcome']['subjects']['count'] < MIN_SIGNIFICANT_FIGURE or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < MIN_SIGNIFICANT_POSITIVE):
         print('Error: the cluster is not large enough to produce statistically reliable results.')
         sys.exit(1)
@@ -256,88 +261,106 @@ def main():
     # Output generation
     cluster['predictions'], _ = generate_predictions(cluster, args.model, model, model_metadata, config)
 
+    # Covariate size check (must match the number of unique episodes)
+    unique_episodes_num = len(torch.unique(cluster['episode_order']))
+    for covariate in cluster['covariates'].keys():
+        assert len(cluster['covariates'][covariate]) == unique_episodes_num, f"Length mismatch: {cluster['covariates'][covariate]} vs {unique_episodes_num}"
+
     # =============== Computing Discrimination Metrics ===============
 
-    if args.task != 'los':  # Only for binary classification tasks
+    if args.task != 'los':  # Only for stay profile discrimination tasks, not length-of-stay task
+
         print('Starting Cluster Discrimination Analysis..')
-        cluster['critical'] = torch.zeros(len(cluster['episode_order']))
-        unique_episodes_num = len(torch.unique(cluster['episode_order']))
+        cluster['critical'] = torch.zeros(len(cluster['episode_order']))     # Criticality tensor (which time samples are critical and which are not)
+
+        # Stay-aggregated outcomes, labels and patient ID's
         task_agg_pass = torch.zeros(unique_episodes_num)                     # Initialize all episode discriminative results to fail, until proven otherwise in the analysis
         task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
         task_agg_patients = []                                               # Aggregated patient IDs per stay
-        order = 0
-
-        # Size check
-        for covariate in cluster['covariates'].keys():
-            assert len(cluster['covariates'][covariate]) == unique_episodes_num, f"Length mismatch: {cluster['covariates'][covariate]} vs {unique_episodes_num}"
         
         # Loop through episodes
+        order = 0
         while order < unique_episodes_num:
             
-            # Update progress
+            # Update progress on the shell display
             dynamic_progress(order, unique_episodes_num)
 
             # Aggregate stay outcomes
             bool_idx = cluster['episode_order'] == order
-            stay_bins_num = (bool_idx).sum().item()
+            stay_bins_num = (bool_idx).sum().item()                          # Number of bins in the stay
 
             episode_start = (torch.where(bool_idx)[0][0]).item()
             episode_end = episode_start + stay_bins_num
 
-            stay_patient_id = cluster['sub_id'][episode_start]  # First sample's patient ID
+            stay_patient_id = cluster['sub_id'][episode_start]               # First sample's patient ID
             task_agg_patients.append(stay_patient_id)
 
             if args.task == 'mortality':
-                # Mortality (bool)
+                # Mortality outcome for stay (bool: False->negative, True->positive)
                 stay_mortality_outcome = torch.round(cluster['labels']['y_m'][bool_idx][-1]).item() == 1.0  
 
                 # Identify stay outcome based on sample outcome, time and critical decision making
                 if (stay_bins_num * model_sample_time < 24.0):
-                    # Criticality spans entire short stays
+                    # Criticality spans the entirity of short stays
                     cluster['critical'][bool_idx] = 1.0
 
                     # Aggregate stay outcomes
+                    # For short stays: predictions must consistently align with threshold requirements
                     task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau']))
                     task_agg_labels[order] = int(stay_mortality_outcome)
                 else:
                     # Compute critical timings
                     if stay_mortality_outcome:
-                        # Critical intervention period
+                        # Critical intervention period for mortality stays (hours before event)
                         hours_before_event_1 = 24.0
                         #hours_before_event_2 = 6.0
                     else:
-                        # Critical monitoring to issue discharge
-                        hours_before_event_1 = 72.0
+                        # Critical monitoring to issue discharge for survival stays (hours before event)
+                        hours_before_event_1 = 24.0
                         #hours_before_event_2 = 12.0
+
+                        # Maximum duration of sustained high risk in survival profiles
+                        max_sustained_high_risk_duration = 24.0 
 
                     # Label critical intervention period in the cluster data
                     # Associated bins
                     b1 = episode_start + max(0, int(stay_bins_num - round(hours_before_event_1/model_sample_time)))     # critical bin index #1
                     #b2 = episode_start + int(stay_bins_num - round(hours_before_event_2/model_sample_time) - 1)         # critical bin index #2
 
-                    # Compute pass label for critical period
+                    # Compute pass label for critical period (must consistently align with threshold in that region)
                     critical_pass = soft_threshold_decision((cluster['predictions'][b1:episode_end]).numpy(), is_deteriorated=stay_mortality_outcome, threshold=model_metadata['tau'])
 
                     # Compute pass label for non-critical period
+                    # Consecutive predictions must be correlated with no frequent probability jumps within any 24 hour durations
+                    # Otherwise, the model is chaotic
                     if b1 > episode_start:
                         non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
                     else:
                         non_critical_pass = True
 
-                    task_agg_pass[order] = int(critical_pass and non_critical_pass)
+                    if stay_mortality_outcome:
+                        # Additional rule for survival profiles: No sustained high risk beyond "max_sustained_high_risk_duration" hours anywhere in the stay
+                        no_sustained_high_risk = not sliding_risk_detector((cluster['predictions'][bool_idx]).numpy(), bin_num = round(max_sustained_high_risk_duration/model_sample_time),
+                            threshold=model_metadata['tau'])
+                        task_agg_pass[order] = int(critical_pass and non_critical_pass and no_sustained_high_risk)
+                    else:
+                        task_agg_pass[order] = int(critical_pass and non_critical_pass)
+
+                    # For long stays: criticality is set to True only for critical periods (close to discharge or death)
                     task_agg_labels[order] = int(stay_mortality_outcome)
                     cluster['critical'][b1:episode_end] = 1.0
 
             elif args.task == 'deterioration':
-                # Deterioration (bool)
+                # Deterioration outcome for stay (bool: False->negative, True->positive)
                 stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0
 
                 # Identify stay outcome based on sample outcome and EWS
                 if (not stay_deterioration_outcome) or (stay_bins_num * model_sample_time < 24.0):
-                    # Criticality spans entire short or non-deteriorated stays
+                    # Criticality spans the entirity of short or non-deteriorated stays
                     cluster['critical'][bool_idx] = 1.0
 
                     # Aggregate stay outcomes
+                    # For short or not deteriorated stays: predictions must consistently align with threshold requirements
                     task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_deterioration_outcome, threshold=model_metadata['tau']))
                     task_agg_labels[order] = int(stay_deterioration_outcome)
                 else:
@@ -350,24 +373,30 @@ def main():
                         b1 = episode_start + int(stay_bins_num/3)   # No high EWS → no deterioration onset detected using standard clinical means
 
                     # Compute pass label for critical period
+                    # For deterioration, we might have hybrid labels (as in deteriorated then stabilized)
                     positive_outcome_period = torch.nonzero((cluster['labels']['y_d'] == 1.0) & bool_idx).squeeze()
                     negative_outcome_period = torch.nonzero((cluster['labels']['y_d'] == 0.0) & bool_idx).squeeze() # For mixed deterioration profile, also compute stabilization period
 
                     if len(positive_outcome_period) > 0:
+                        # The deterioration prediction must be consistently above threshold for the positive outcome period
                         critical_pass_positive = soft_threshold_decision((cluster['predictions'][positive_outcome_period]).numpy(), is_deteriorated=True, threshold=model_metadata['tau'])
                     else:
                         critical_pass_positive = True
 
                     if len(negative_outcome_period) * model_sample_time >= 5:
-                        # Assume stability period is meaningful only if at least 5 hours have passed
+                        # Assume stability period is meaningful only if at least 5 hours have passed since stabilization confirmation
+                        # The stability period must be consistently below threshold for the stabilization period
                         critical_pass_negative = soft_threshold_decision((cluster['predictions'][negative_outcome_period]).numpy(), is_deteriorated=False, threshold=model_metadata['tau'])
                     else:
                         critical_pass_negative = True
 
-                    critical_pass = critical_pass_positive & critical_pass_negative
+                    # Pass during critical period is governed by success in both deteriorated and stability profiles
+                    critical_pass = critical_pass_positive and critical_pass_negative
 
                     # Compute pass label for non-critical period
                     if b1 > episode_start:
+                        # Consecutive predictions must be correlated with no frequent probability jumps within any 24 hour durations
+                        # Otherwise, the model is chaotic
                         non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy())
                     else:
                         non_critical_pass = True
@@ -618,16 +647,18 @@ def main():
 
     # =============== Sub-Group Analysis ===============
 
-    # Limit sub-group analysis to external datasets
+    # Limit sub-group analysis to external datasets only
+    # Justification: internal datasets usually don't have statistically significant subgroup counts because they're small
     if not is_internal:
-        for covariate in cluster['covariates'].keys():
-            # Create subgroups
+        # Loop over desired subgroup covariates
+        for covariate in ['age', 'gender', 'race']:
+            # Create subgroups for the covariate
             if covariate == 'age':
                 # Age subgroups
                 subgroups = {
                     '>=65': {
                         'mask': cluster['covariates']['age'] >= 65, # Tensor
-                        'count': torch.sum(cluster['covariates']['age'] >= 65).item() # Int
+                        'count': torch.sum(cluster['covariates']['age'] >= 65).item() # int
                     },
                     '<65': {
                         'mask': cluster['covariates']['age'] < 65, # Tensor
@@ -640,15 +671,18 @@ def main():
                 subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']] # Tensor
                 subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']] # Tensor
                 subgroups['<65']['task_agg_patients'] = task_agg_patients[subgroups['<65']['mask'].numpy()] # Numpy array
+
+                # Covariates to be balanced
+                balance_covariates = [cov for cov in ['gender', 'morbidity', 'init_ews', 'insurance', 'status', 'race'] if cov in cluster['covariates']] 
             elif covariate == 'gender':
                 # Gender subgroups
                 subgroups = {
                     'male': {
-                        'mask': cluster['covariates']['gender'] == 2, # Tensor
+                        'mask': cluster['covariates']['gender'] == 2, # Tensor (2 is the code for male from the preprocessing stage)
                         'count': torch.sum(cluster['covariates']['gender'] == 2).item() # int
                     },
                     'female': {
-                        'mask': cluster['covariates']['gender'] == 1, # Tensor
+                        'mask': cluster['covariates']['gender'] == 1, # Tensor (1 is the code for female from the preprocessing stage)
                         'count': torch.sum(cluster['covariates']['gender'] == 1).item() # int
                     }
                     }
@@ -658,6 +692,9 @@ def main():
                 subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']] # Tensor
                 subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']] # Tensor
                 subgroups['female']['task_agg_patients'] = task_agg_patients[subgroups['female']['mask'].numpy()] # Numpy array
+
+                # Covariates to be balanced
+                balance_covariates = [cov for cov in ['age', 'morbidity', 'init_ews', 'insurance', 'status', 'race'] if cov in cluster['covariates']] 
             elif covariate == 'race':
                 # Ethnicity subgroups
                 # Create ethnicity subgroups with minimum acceptable statistical size
@@ -679,23 +716,68 @@ def main():
                         'count': subgroup_info['count'] # int
                     }
 
+                # Covariates to be balanced
+                balance_covariates = [cov for cov in ['gender', 'age', 'init_ews', 'morbidity', 'insurance', 'status'] if cov in cluster['covariates']] 
+
             # Delete statistically insignificant subgroups and determine majority group
             max_count = 0
             group_with_max_count = None
             for subgroup in subgroups.keys():
                 # Subgroup should have at least MIN_SIGNIFICANT_FIGURE patients and MIN_SIGNIFICANT_POSITIVE positive cases
-                if subgroups[subgroup]['count'] < MIN_SIGNIFICANT_FIGURE and torch.sum(subgroups[subgroup]['task_agg_labels']==1).item() < MIN_SIGNIFICANT_POSITIVE:
+                if subgroups[subgroup]['count'] < MIN_SIGNIFICANT_FIGURE or (args.task!='los' and torch.sum(subgroups[subgroup]['task_agg_labels']==1).item() < MIN_SIGNIFICANT_POSITIVE):
                     del subgroups[subgroup]
                 elif subgroups[subgroup]['count'] > max_count:
                     max_count = subgroups[subgroup]['count']
                     group_with_max_count = subgroup
 
+            # Generate covariate arrays
+            covariate_array = cluster['covariates'][covariate].numpy() # Comparison covariate array
+            b_covariates_columns = []
+            for b_cov in balance_covariates:
+                # 1. Get the balance covariate array from the original tensor
+                b_cov_array = cluster['covariates'][b_cov].numpy()
+
+                # 2. Standardize the balance covariate by normalization (if non-categorical) or one-hot encoding (if categorical)
+                if eval_dataset['metadata']['static_features']['info'][b_cov]['is_categorical']:
+                    # np.eye creates an identity matrix; indexing it performs the encoding
+                    num_classes = eval_dataset['metadata']['static_features']['info'][b_cov]['categ_max'] - eval_dataset['metadata']['static_features']['info'][b_cov]['categ_min'] + 1                
+                    b_cov_array = np.eye(num_classes)[b_cov_array]
+                else:
+                    # Normalize
+                    b_cov_array = ((b_cov_array-np.mean(b_cov_array)) / np.std(b_cov_array)).reshape(-1, 1)
+                
+                # 3. Add to a stack list
+                b_covariates_columns.append(b_cov_array)
+
+            # Final stack: result will be (N_unique_patients, length of balance covariates)
+            b_covariates = np.column_stack(b_covariates_columns)
+
+            # Generate IPW weights
+            ipw_result = generate_ipw_weights_multigroup(
+                group_indicator=covariate_array,
+                covariates=b_covariates,
+                truncate_percentile=99
+            )
+
+            print(f"IPW weights generated for {ipw_result['n_patients']} patients across {ipw_result['n_groups']} groups")
+            print(f"Group counts: {ipw_result['group_counts']}")
+            print(f"Group prevalences: {ipw_result['group_prevalences']}")
+            print(f"Truncation applied: {ipw_result['truncated']} (limit={ipw_result['truncation_limit']:.3f})")
+
+            # Check covariate balance for all pairs
+            balance_result = check_covariate_balance_multigroup(
+                group_indicator=covariate_array,
+                covariates=b_covariates,
+                covariate_names=balance_covariates,
+                weights=ipw_result['weights']
+            )
+
+            print("\nCovariate Balance (Pairwise):")
+            print(balance_result['summary_table'].to_string(index=False))
+            print(f"Balanced after weighting (all |SMD| < 0.1): {balance_result['balanced']}")
+
             # Proceed with analysis only if there are at least two subgroups
             if len(subgroups.keys()) > 1:
-
-                # Print which race codes belong to which subgroups in case of merging
-                if covariate == 'race':
-                    print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
 
                 # Discrimination and calibration tasks    
                 if args.task != 'los':
@@ -704,11 +786,18 @@ def main():
                     print(f"{covariate.upper()} SUBGROUPS DISCRIMINATION RESULTS")
                     print("="*60)
 
-                    # Individual subgroups
+                    # Individual subgroups statistics
                     for subgroup in subgroups.keys():
+                        # Print which race codes belong to which subgroups in case of merging and ethnicity subgroup comparison
+                        if covariate == 'race':
+                            print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
+
+                        # Determine subgroup propensity weights
+                        subgroup_weights_per_stay = ipw_result['weights'][subgroups[subgroup]['mask']]
+                            
                         print(f'extracting discrimination metrics for {subgroup} group...')
                         subgroups[subgroup]['disc_metrics'] = compute_discrimination_metrics_with_rubin(
-                            subgroups[subgroup]['task_agg_pass'], subgroups[subgroup]['task_agg_labels'], subgroups[subgroup]['task_agg_patients'], n_subsamples=100
+                            subgroups[subgroup]['task_agg_pass'], subgroups[subgroup]['task_agg_labels'], subgroups[subgroup]['task_agg_patients'], weights=subgroup_weights_per_stay, n_subsamples=100
                         )
 
                     # Comparison of current subgroup with majority group
@@ -738,6 +827,13 @@ def main():
 
                     # Individual subgroups
                     for subgroup in subgroups.keys():
+                        # Print which race codes belong to which subgroups in case of merging and ethnicity subgroup comparison
+                        if covariate == 'race':
+                            print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
+
+                        # Determine subgroup propensity weights
+                        subgroup_weights_per_stay = ipw_result['weights'][subgroups[subgroup]['mask']]
+
                         print(f'extracting calibration metrics for {subgroup} group...')
 
                         # Convert tensors to numpy
@@ -747,12 +843,20 @@ def main():
                         all_critical_np = cluster['critical'].numpy()
 
                         # Associated attributes
-                        unique_subgroup_patients = task_agg_patients[subgroups[subgroup]['mask'].numpy()] # numpy array
+                        unique_subgroup_patients = subgroups[subgroup]['task_agg_patients'] # numpy array
                         associated_idx = np.isin(all_ids_np, unique_subgroup_patients) # numpy array
                         associated_patients = all_ids_np[associated_idx] # numpy array
                         associated_predictions = all_preds_np[associated_idx] # numpy array
                         associated_labels = all_labels_np[associated_idx] # numpy array
                         associated_criticality = all_critical_np[associated_idx] # numpy array
+                        weight_df = pd.DataFrame({
+                            'patient_id': unique_subgroup_patients,
+                            'weight': subgroup_weights_per_stay
+                        }) # Create DataFrame for lookup
+                        pred_df = pd.DataFrame({
+                            'patient_id': associated_patients
+                        }) # Map weights to predictions
+                        associated_weights = pred_df.merge(weight_df, on='patient_id', how='left')['weight'].values # Merge to get associated weights
 
                         for criticality in [0.0, 1.0]:
                             # Criticality band
@@ -762,6 +866,7 @@ def main():
                                 labels=all_labels_np[criticality_idx],
                                 predictions=all_preds_np[criticality_idx],
                                 patient_ids=associated_patients[criticality_idx],  # Patient IDs for bootstrapping
+                                weights=associated_weights[criticality_idx],
                                 n_bootstrap=1000
                             )
                 else:
@@ -772,6 +877,13 @@ def main():
 
                     # Individual subgroups
                     for subgroup in subgroups.keys():
+                        # Print which race codes belong to which subgroups in case of merging and ethnicity subgroup comparison
+                        if covariate == 'race':
+                            print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
+
+                        # Determine subgroup propensity weights
+                        subgroup_weights_per_stay = ipw_result['weights'][subgroups[subgroup]['mask']]
+
                         print(f'extracting regression metrics for {subgroup} group...')
 
                         # Convert tensors to numpy
@@ -781,14 +893,22 @@ def main():
                         all_critical_np = cluster['critical'].numpy()
 
                         # Associated attributes
-                        unique_subgroup_patients = task_agg_patients[subgroups[subgroup]['mask'].numpy()] # numpy array
+                        unique_subgroup_patients = subgroups[subgroup]['task_agg_patients'] # numpy array
                         associated_idx = np.isin(all_ids_np, unique_subgroup_patients) # numpy array
                         associated_patients = all_ids_np[associated_idx] # numpy array
                         associated_predictions = all_preds_np[associated_idx] # numpy array
                         associated_labels = all_labels_np[associated_idx] # numpy array
                         associated_criticality = all_critical_np[associated_idx] # numpy array
+                        weight_df = pd.DataFrame({
+                            'patient_id': unique_subgroup_patients,
+                            'weight': subgroup_weights_per_stay
+                        }) # Create DataFrame for lookup
+                        pred_df = pd.DataFrame({
+                            'patient_id': associated_patients
+                        }) # Map weights to predictions
+                        associated_weights = pred_df.merge(weight_df, on='patient_id', how='left')['weight'].values # Merge to get associated weights
                         
-                        subgroups[subgroup]['reg_metrics'] = compute_length_of_stay_metrics(predictions=associated_predictions, labels=associated_labels, patient_ids=associated_patients)
+                        subgroups[subgroup]['reg_metrics'] = compute_length_of_stay_metrics(predictions=associated_predictions, labels=associated_labels, patient_ids=associated_patients, weights=associated_weights)
                         print_length_of_stay_report(subgroups[subgroup]['reg_metrics'], cluster_name=subgroup)
 
                     # Comparison of current subgroup with majority group
