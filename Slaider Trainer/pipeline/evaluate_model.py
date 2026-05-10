@@ -462,10 +462,29 @@ def main():
     if args.task != 'los':  # Only for binary classification tasks
         print('Starting Cluster Calibration Analysis..')
 
+        # Subject ID tensor
+        sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
+
+        # Evaluate on entire cluster first
+        calibration_results = evaluate_calibration(
+                labels=cluster['labels'][task_key],
+                predictions=cluster['predictions'],
+                patient_ids=sub_id_tensor.numpy(),  # Patient IDs for bootstrapping
+                n_bootstrap=1000
+            )
+
+        # Save results
+        os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
+        with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_ALL.json'), 'w') as f:
+            json.dump(calibration_results, f, indent=2, default=convert_to_serializable)
+
+        # Plot calibration curve
+        plot_calibration_curve(calibration_results['point_estimates'], 
+                            save_path=os.path.join(args.result_dir, args.dataset, f'calibration_curve_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_ALL.png'))
+
         # Evaluate on two bands: critical and non-critical
         for criticality in [0.0, 1.0]:
             # Criticality band
-            sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
             criticality_idx = torch.round(cluster['critical']) == round(criticality)      
         
             calibration_results = evaluate_calibration(
@@ -480,8 +499,6 @@ def main():
             else:
                 dataset_internal_marker = 'external'
 
-            os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
-            
             with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.json'), 'w') as f:
                 json.dump(calibration_results, f, indent=2, default=convert_to_serializable)
             
@@ -510,35 +527,40 @@ def main():
         print_length_of_stay_report(regression_results['cluster'], cluster_name='All Stays')
 
         # Perform analysis on short stays alone
-        if torch.sum(short_idx) >= MIN_SIGNIFICANT_FIGURE:
+        unique_subperiod_patient_num = torch.unique(sub_id_tensor[short_idx]).numel()
+        if unique_subperiod_patient_num >= MIN_SIGNIFICANT_FIGURE:
             regression_results['short'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][short_idx], labels=cluster['labels'][task_key][short_idx], patient_ids=sub_id_tensor[short_idx])
             print_length_of_stay_report(regression_results['short'], cluster_name='Short Stays')
         else:
             print('Short stays are not statistically significant, skipping regression analysis..')
 
         # Perform analysis on medium stays alone
-        if torch.sum(medium_idx) >= MIN_SIGNIFICANT_FIGURE:
+        unique_subperiod_patient_num = torch.unique(sub_id_tensor[medium_idx]).numel()
+        if unique_subperiod_patient_num >= MIN_SIGNIFICANT_FIGURE:
             regression_results['medium'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][medium_idx], labels=cluster['labels'][task_key][medium_idx], patient_ids=sub_id_tensor[medium_idx])
             print_length_of_stay_report(regression_results['medium'], cluster_name='Medium Stays')
         else:
             print('Medium stays are not statistically significant, skipping regression analysis..')
 
         # Perform analysis on long stays alone
-        if torch.sum(long_idx) >= MIN_SIGNIFICANT_FIGURE:
+        unique_subperiod_patient_num = torch.unique(sub_id_tensor[long_idx]).numel()
+        if unique_subperiod_patient_num >= MIN_SIGNIFICANT_FIGURE:
             regression_results['long'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][long_idx], labels=cluster['labels'][task_key][long_idx], patient_ids=sub_id_tensor[long_idx])
             print_length_of_stay_report(regression_results['long'], cluster_name='Long Stays')
         else:
             print('Long stays are not statistically significant, skipping regression analysis..')
 
         # Perform analysis on early time samples alone
-        if torch.sum(early_idx) >= MIN_SIGNIFICANT_FIGURE:
+        unique_subperiod_patient_num = torch.unique(sub_id_tensor[early_idx]).numel()
+        if unique_subperiod_patient_num >= MIN_SIGNIFICANT_FIGURE:
             regression_results['early'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][early_idx], labels=cluster['labels'][task_key][early_idx], patient_ids=sub_id_tensor[early_idx])
             print_length_of_stay_report(regression_results['early'], cluster_name='Early Stays')
         else:
             print('Early stays are not statistically significant, skipping regression analysis..')
 
         # Perform analysis on late time samples alone
-        if torch.sum(late_idx) >= MIN_SIGNIFICANT_FIGURE:
+        unique_subperiod_patient_num = torch.unique(sub_id_tensor[late_idx]).numel()
+        if unique_subperiod_patient_num >= MIN_SIGNIFICANT_FIGURE:
             regression_results['late'] = compute_length_of_stay_metrics(predictions=cluster['predictions'][late_idx], labels=cluster['labels'][task_key][late_idx], patient_ids=sub_id_tensor[late_idx])
             print_length_of_stay_report(regression_results['late'], cluster_name='Late Stays')
         else:
