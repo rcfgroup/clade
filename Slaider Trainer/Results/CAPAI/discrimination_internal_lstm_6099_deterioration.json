@@ -1,0 +1,38 @@
+{
+  "task": "deterioration",
+  "model": "lstm",
+  "dataset": "CAPAI",
+  "metrics": {
+    "sensitivity": {
+      "estimate": 0.7079079151153564,
+      "standard_error": 0.0303256344050169,
+      "ci_lower": 0.6484692822857064,
+      "ci_upper": 0.7673465479450065,
+      "df": 48557.640625
+    },
+    "specificity": {
+      "estimate": 0.5753130912780762,
+      "standard_error": 0.010645846836268902,
+      "ci_lower": 0.5544473914710931,
+      "ci_upper": 0.5961787910850592,
+      "df": 113037.1796875
+    },
+    "rejection_rate": {
+      "estimate": 0.0034839233849197626,
+      "standard_error": 0.0012378809042274952,
+      "ci_lower": 0.001057541352156282,
+      "ci_upper": 0.005910305417683243,
+      "df": 16311.6484375
+    },
+    "precision": {
+      "estimate": 0.15090040862560272,
+      "standard_error": 0.010994371958076954,
+      "ci_lower": 0.12935140618479618,
+      "ci_upper": 0.17244941106640926,
+      "df": 60745.09765625
+    }
+  },
+  "n_stays": 2847,
+  "n_patients": 2457,
+  "positive_rate": 0.08956796675920486
+}

@@ -40,7 +40,7 @@ from util import (
 import numpy as np
 import json
 import pandas as pd
-import stats
+from scipy import stats
 
 def dynamic_progress(current, total, width=50):
     """Print a dynamic progress bar."""
@@ -136,7 +136,8 @@ def main():
         eval_dataset = torch.load(os.path.join(args.post_dataset_dir, args.dataset, file))
 
         # Add cluster covariate variables for subgroup analysis later
-        cluster['covariates'] = {item: None for item in ['morbidity', 'age', 'gender', 'init_ews', 'race'] if item in eval_dataset['features']['static'].keys()} # Subgroup covariates
+        if 'covariates' not in cluster:
+            cluster['covariates'] = {item: None for item in ['morbidity', 'age', 'gender', 'init_ews', 'race'] if item in eval_dataset['features']['static'].keys()} # Subgroup covariates
 
         # Evaluation prerequisites check
         if (('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) or ('mortality' not in eval_dataset['metadata']['labels']['names'])) and args.task == 'deterioration':
@@ -238,7 +239,7 @@ def main():
         else:
             cluster['episode_order'] = torch.cat([cluster['episode_order'], eval_dataset['episode_order'] + episode_order_increment])
         
-        episode_order_increment+=cluster['episode_order'][-1]
+        episode_order_increment += eval_dataset['episode_order'].max().item() + 1
 
     # =============== Execute evaluation here ==================
     # ============== Overal Cluster Evaluation =================
@@ -270,6 +271,11 @@ def main():
 
     # =============== Computing Discrimination Metrics ===============
 
+    # Aggregate patient ID's per unique stay, in order
+    _, first_indices = np.unique(cluster['episode_order'].numpy(), 
+            return_index=True)
+    task_agg_patients = np.array(cluster['sub_id'])[first_indices]             # Aggregated patient IDs per stay
+
     if args.task != 'los':  # Only for stay profile discrimination tasks, not length-of-stay task
 
         print('Starting Cluster Discrimination Analysis..')
@@ -279,7 +285,6 @@ def main():
         task_agg_pass = torch.zeros(unique_episodes_num)                     # Initialize all episode discriminative results to fail, until proven otherwise in the analysis
         task_agg_labels = torch.zeros(unique_episodes_num)                   # Aggregated labels per stay
         task_agg_chaos = torch.zeros(unique_episodes_num)                    # Aggregated chaos incidents on stay level (when was the model unable to make a reliable decision??)
-        task_agg_patients = []                                               # Aggregated patient IDs per stay
         
         # Loop through episodes
         order = 0
@@ -294,9 +299,6 @@ def main():
 
             episode_start = (torch.where(bool_idx)[0][0]).item()
             episode_end = episode_start + stay_bins_num
-
-            stay_patient_id = cluster['sub_id'][episode_start]               # First sample's patient ID
-            task_agg_patients.append(stay_patient_id)
 
             if args.task == 'mortality':
                 # Mortality outcome for stay (bool: False->negative, True->positive)
@@ -416,8 +418,6 @@ def main():
             # Increment order
             order+=1
 
-        task_agg_patients = np.array(task_agg_patients)
-
         # Compute metrics
         # Use Rubin's rules for within-patient correlation
         print("\n" + "="*60)
@@ -460,13 +460,13 @@ def main():
     # =============== Computing Calibration Metrics ===============
 
     # Evaluate calibration
+    # Subject ID tensor
+    sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
     if args.task != 'los':  # Only for binary classification tasks
         print('Starting Cluster Calibration Analysis..')
 
-        # Subject ID tensor
-        sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
-
         # Evaluate on entire cluster first
+        print('Entire Cluster..')
         calibration_results = evaluate_calibration(
                 labels=cluster['labels'][task_key],
                 predictions=cluster['predictions'],
@@ -475,6 +475,11 @@ def main():
             )
 
         # Save results
+        if is_internal:
+            dataset_internal_marker = 'internal'
+        else:
+            dataset_internal_marker = 'external'
+            
         os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
         with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_ALL.json'), 'w') as f:
             json.dump(calibration_results, f, indent=2, default=convert_to_serializable)
@@ -486,19 +491,15 @@ def main():
         # Evaluate on two bands: critical and non-critical
         for criticality in [0.0, 1.0]:
             # Criticality band
-            criticality_idx = torch.round(cluster['critical']) == round(criticality)      
-        
+            criticality_idx = torch.round(cluster['critical']) == round(criticality)    
+
+            print(f'Criticality Band {criticality}...')
             calibration_results = evaluate_calibration(
                 labels=cluster['labels'][task_key][criticality_idx],
                 predictions=cluster['predictions'][criticality_idx],
                 patient_ids=sub_id_tensor[criticality_idx].numpy(),  # Patient IDs for bootstrapping
                 n_bootstrap=1000
             )
-            
-            if is_internal:
-                dataset_internal_marker = 'internal'
-            else:
-                dataset_internal_marker = 'external'
 
             with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.json'), 'w') as f:
                 json.dump(calibration_results, f, indent=2, default=convert_to_serializable)
@@ -523,7 +524,6 @@ def main():
         late_idx = cluster['labels'][task_key] <= 72.0    # Late times in stays (<= 72 hrs before discharge/death)
 
         # Perform analysis on full cluster
-        sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
         regression_results['cluster'] = compute_length_of_stay_metrics(predictions=cluster['predictions'], labels=cluster['labels'][task_key], patient_ids=sub_id_tensor)
         print_length_of_stay_report(regression_results['cluster'], cluster_name='All Stays')
 
@@ -736,15 +736,16 @@ def main():
                         'mask': cluster['covariates']['age'] < 65, # Tensor
                         'count': torch.sum(cluster['covariates']['age'] < 65).item() # int
                     }
-                    }
-                subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']] # Tensor
-                subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']] # Tensor
-                subgroups['>=65']['task_agg_chaos'] = task_agg_chaos[subgroups['>=65']['mask']] # Tensor
+                    }   
                 subgroups['>=65']['task_agg_patients'] = task_agg_patients[subgroups['>=65']['mask'].numpy()] # Numpy array
-                subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']] # Tensor
-                subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']] # Tensor
-                subgroups['<65']['task_agg_chaos'] = task_agg_chaos[subgroups['<65']['mask']] # Tensor
                 subgroups['<65']['task_agg_patients'] = task_agg_patients[subgroups['<65']['mask'].numpy()] # Numpy array
+                if args.task != 'los':
+                    subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']] # Tensor
+                    subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']] # Tensor
+                    subgroups['>=65']['task_agg_chaos'] = task_agg_chaos[subgroups['>=65']['mask']] # Tensor
+                    subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']] # Tensor
+                    subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']] # Tensor
+                    subgroups['<65']['task_agg_chaos'] = task_agg_chaos[subgroups['<65']['mask']] # Tensor
 
                 # Covariates to be balanced
                 balance_covariates = [cov for cov in ['gender', 'morbidity', 'init_ews', 'insurance', 'status', 'race'] if cov in cluster['covariates']] 
@@ -760,14 +761,15 @@ def main():
                         'count': torch.sum(cluster['covariates']['gender'] == 1).item() # int
                     }
                     }
-                subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']] # Tensor
-                subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']] # Tensor
-                subgroups['male']['task_agg_chaos'] = task_agg_chaos[subgroups['male']['mask']] # Tensor
                 subgroups['male']['task_agg_patients'] = task_agg_patients[subgroups['male']['mask'].numpy()] # Numpy array
-                subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']] # Tensor
-                subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']] # Tensor
-                subgroups['female']['task_agg_chaos'] = task_agg_chaos[subgroups['female']['mask']] # Tensor
                 subgroups['female']['task_agg_patients'] = task_agg_patients[subgroups['female']['mask'].numpy()] # Numpy array
+                if args.task != 'los':
+                    subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']] # Tensor
+                    subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']] # Tensor
+                    subgroups['male']['task_agg_chaos'] = task_agg_chaos[subgroups['male']['mask']] # Tensor
+                    subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']] # Tensor
+                    subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']] # Tensor
+                    subgroups['female']['task_agg_chaos'] = task_agg_chaos[subgroups['female']['mask']] # Tensor
 
                 # Covariates to be balanced
                 balance_covariates = [cov for cov in ['age', 'morbidity', 'init_ews', 'insurance', 'status', 'race'] if cov in cluster['covariates']] 
@@ -783,15 +785,23 @@ def main():
                 subgroups = {}
                 
                 for subgroup_name, subgroup_info in ethnicity_subgroups.items():
-                    subgroups[subgroup_name] = {
-                        'mask': subgroup_info['mask'], # Tensor
-                        'task_agg_pass': task_agg_pass[subgroup_info['mask']], # Tensor
-                        'task_agg_labels': task_agg_labels[subgroup_info['mask']], # Tensor
-                        'task_agg_chaos': task_agg_chaos[subgroup_info['mask']], # Tensor
-                        'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
-                        'codes': subgroup_info['codes'],  # Original ethnicity codes in this group (list)
-                        'count': subgroup_info['count'] # int
-                    }
+                    if args.task != 'los':
+                        subgroups[subgroup_name] = {
+                            'mask': subgroup_info['mask'], # Tensor
+                            'task_agg_pass': task_agg_pass[subgroup_info['mask']], # Tensor
+                            'task_agg_labels': task_agg_labels[subgroup_info['mask']], # Tensor
+                            'task_agg_chaos': task_agg_chaos[subgroup_info['mask']], # Tensor
+                            'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
+                            'codes': subgroup_info['codes'],  # Original ethnicity codes in this group (list)
+                            'count': subgroup_info['count'] # int
+                        }
+                    else:
+                        subgroups[subgroup_name] = {
+                            'mask': subgroup_info['mask'], # Tensor
+                            'codes': subgroup_info['codes'], # Original ethnicity codes in this group (list)
+                            'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
+                            'count': subgroup_info['count'] # int
+                        }
 
                 # Covariates to be balanced
                 balance_covariates = [cov for cov in ['gender', 'age', 'init_ews', 'morbidity', 'insurance', 'status'] if cov in cluster['covariates']] 
@@ -1034,8 +1044,8 @@ def main():
                             std_maj  = majority['std']
                             std_min  = minority['std']
                             ci_lo_maj = majority['ci_lower']
-                            ci_hi_min = minority['ci_upper']
-                            ci_lo_maj = majority['ci_lower']
+                            ci_lo_min = minority['ci_lower']
+                            ci_hi_maj = majority['ci_upper']
                             ci_hi_min = minority['ci_upper']
 
                             difference = mean_maj - mean_min
