@@ -1999,7 +1999,7 @@ def generate_ipw_weights_multigroup(group_indicator, covariates, truncate_percen
     
     # Fit multinomial logistic regression to get P(group = k | X)
     # Note: sklearn's LogisticRegression with multi_class='multinomial' handles >2 classes
-    prop_model = LogisticRegression(max_iter=1000, random_state=42, multi_class='multinomial')
+    prop_model = LogisticRegression(max_iter=1000, random_state=42)
     prop_model.fit(covariates, group_indicator)
     
     # Get propensity scores for all groups (n_patients × n_groups)
@@ -2112,11 +2112,11 @@ def check_covariate_balance_multigroup(group_indicator, covariates, covariate_na
     
     # Check balance (all pairwise SMDs < threshold)
     if weights is not None:
-        all_smd_values = np.concatenate([list(smd_after[pair].values()) for pair in smd_after.keys()])
-        balanced = np.all(np.abs(all_smd_values) < threshold)
+        all_smd_values = np.concatenate(list(smd_after.values()))
     else:
-        all_smd_values = np.concatenate([list(smd_before[pair].values()) for pair in smd_before.keys()])
-        balanced = np.all(np.abs(all_smd_values) < threshold)
+        all_smd_values = np.concatenate(list(smd_before.values()))
+
+    balanced = np.all(np.abs(all_smd_values) < threshold)
     
     # Create summary table
     rows = []

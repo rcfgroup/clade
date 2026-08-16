@@ -108,6 +108,12 @@ def main():
             post_mortality=model_metadata['training_set_metadata']['post_mortality']
             )
 
+    # Dataset marker identification for later stages
+    if is_internal:
+        dataset_internal_marker = 'internal'
+    else:
+        dataset_internal_marker = 'external'
+
     # ================= Cluster Creation ==================
 
     # Initialize the cluster
@@ -198,8 +204,8 @@ def main():
         if 'stats' not in cluster.keys():
             cluster['stats'] = keep_count_paths(eval_dataset['stats'])  # Copy statistics from first file
         else:
-            "requires testing"
-            cluster['stats'] = add_counts(original=eval_dataset['stats'], reduced=cluster['stats'])  # Add statistics from later files
+            if file != "val.pt":
+                cluster['stats'] = add_counts(original=eval_dataset['stats'], reduced=cluster['stats'])  # Add statistics from later files
 
         # Append static features
         for feature in eval_dataset['features']['static'].keys():
@@ -241,6 +247,14 @@ def main():
         
         episode_order_increment += eval_dataset['episode_order'].max().item() + 1
 
+    # Subject ID tensor
+    sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
+
+    # Aggregate patient ID's per unique stay, in order
+    _, first_indices = np.unique(cluster['episode_order'].numpy(), 
+            return_index=True)
+    task_agg_patients = np.array(cluster['sub_id'])[first_indices]             # Aggregated patient IDs per stay
+    
     # =============== Execute evaluation here ==================
     # ============== Overal Cluster Evaluation =================
 
@@ -270,12 +284,7 @@ def main():
         assert len(cluster['covariates'][covariate]) == unique_episodes_num, f"Length mismatch: {cluster['covariates'][covariate]} vs {unique_episodes_num}"
 
     # =============== Computing Discrimination Metrics ===============
-
-    # Aggregate patient ID's per unique stay, in order
-    _, first_indices = np.unique(cluster['episode_order'].numpy(), 
-            return_index=True)
-    task_agg_patients = np.array(cluster['sub_id'])[first_indices]             # Aggregated patient IDs per stay
-
+    
     if args.task != 'los':  # Only for stay profile discrimination tasks, not length-of-stay task
 
         print('Starting Cluster Discrimination Analysis..')
@@ -417,7 +426,7 @@ def main():
             
             # Increment order
             order+=1
-
+        """
         # Compute metrics
         # Use Rubin's rules for within-patient correlation
         print("\n" + "="*60)
@@ -449,19 +458,12 @@ def main():
             'positive_rate': float(task_agg_labels.sum() / len(task_agg_labels))
         }
 
-        if is_internal:
-            dataset_internal_marker = 'internal'
-        else:
-            dataset_internal_marker = 'external'
-
         with open(os.path.join(args.result_dir, args.dataset, f'discrimination_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
             json.dump(results, f, indent=2, default=convert_to_serializable)
     
     # =============== Computing Calibration Metrics ===============
 
     # Evaluate calibration
-    # Subject ID tensor
-    sub_id_tensor = torch.tensor(cluster['sub_id'], dtype=torch.long)
     if args.task != 'los':  # Only for binary classification tasks
         print('Starting Cluster Calibration Analysis..')
 
@@ -471,15 +473,10 @@ def main():
                 labels=cluster['labels'][task_key],
                 predictions=cluster['predictions'],
                 patient_ids=sub_id_tensor.numpy(),  # Patient IDs for bootstrapping
-                n_bootstrap=1000
+                n_bootstrap=100
             )
 
         # Save results
-        if is_internal:
-            dataset_internal_marker = 'internal'
-        else:
-            dataset_internal_marker = 'external'
-            
         os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
         with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_ALL.json'), 'w') as f:
             json.dump(calibration_results, f, indent=2, default=convert_to_serializable)
@@ -498,7 +495,7 @@ def main():
                 labels=cluster['labels'][task_key][criticality_idx],
                 predictions=cluster['predictions'][criticality_idx],
                 patient_ids=sub_id_tensor[criticality_idx].numpy(),  # Patient IDs for bootstrapping
-                n_bootstrap=1000
+                n_bootstrap=100
             )
 
             with open(os.path.join(args.result_dir, args.dataset, f'calibration_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.json'), 'w') as f:
@@ -507,7 +504,7 @@ def main():
             # Plot calibration curve
             plot_calibration_curve(calibration_results['point_estimates'], 
                                 save_path=os.path.join(args.result_dir, args.dataset, f'calibration_curve_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_criticality_{criticality}.png'))
-
+   
     # =============== Computing Regression Metrics ===============
 
     # Evaluate regression
@@ -567,17 +564,12 @@ def main():
         else:
             print('Late stays are not statistically significant, skipping regression analysis..')
 
-        # Save regression results 
-        if is_internal:
-            dataset_internal_marker = 'internal'
-        else:
-            dataset_internal_marker = 'external'
-            
+        # Save regression results     
         os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
             
         with open(os.path.join(args.result_dir, args.dataset, f'regression_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}.json'), 'w') as f:
             json.dump(regression_results, f, indent=2, default=convert_to_serializable)
-
+ 
     # =============== Inter-cluster Evaluation ===============
 
     if not is_internal:
@@ -716,7 +708,7 @@ def main():
                         # Save results
                         with open(os.path.join(external_data_dir, external_file), 'w') as f:
                             json.dump(external_data, f, indent=2, default=convert_to_serializable)
-
+ """
     # =============== Sub-Group Analysis ===============
 
     # Limit sub-group analysis to external datasets only
@@ -829,7 +821,8 @@ def main():
                 # 2. Standardize the balance covariate by normalization (if non-categorical) or one-hot encoding (if categorical)
                 if eval_dataset['metadata']['static_features']['info'][b_cov]['is_categorical']:
                     # np.eye creates an identity matrix; indexing it performs the encoding
-                    num_classes = eval_dataset['metadata']['static_features']['info'][b_cov]['categ_max'] - eval_dataset['metadata']['static_features']['info'][b_cov]['categ_min'] + 1                
+                    num_classes = eval_dataset['metadata']['static_features']['info'][b_cov]['categ_max'] - eval_dataset['metadata']['static_features']['info'][b_cov]['categ_min'] + 1    
+                    b_cov_array = b_cov_array.astype(int) # Convert to int for the identity indexing to work            
                     b_cov_array = np.eye(num_classes)[b_cov_array]
                 else:
                     # Normalize
@@ -861,8 +854,8 @@ def main():
                 weights=ipw_result['weights']
             )
 
-            print("\nCovariate Balance (Pairwise):")
-            print(balance_result['summary_table'].to_string(index=False))
+            #print("\nCovariate Balance (Pairwise):")
+            #print(balance_result['summary_table'].to_string(index=False))
             print(f"Balanced after weighting (all |SMD| < 0.1): {balance_result['balanced']}")
 
             # Proceed with analysis only if there are at least two subgroups
@@ -924,7 +917,7 @@ def main():
                             difference_status = "Not significant" if ci_contains_zero else "Significant"
 
                             # Print results
-                            print(f"Difference in {covariate} between {group_with_max_count} and {subgroup}: {subgroups[subgroup]['inter_group_disc_metrics'][metric]['mean']:.3f} "
+                            print(f"Difference in {covariate} between {group_with_max_count} and {subgroup} for {metric}: {subgroups[subgroup]['inter_group_disc_metrics'][metric]['mean']:.3f} "
                                 f"(95% CI: {subgroups[subgroup]['inter_group_disc_metrics'][metric]['ci_lower']:.3f}–{subgroups[subgroup]['inter_group_disc_metrics'][metric]['ci_upper']:.3f}) "
                                 f"Significance: {difference_status}")
 
@@ -971,7 +964,7 @@ def main():
                             predictions=associated_predictions,
                             patient_ids=associated_patients,  # Patient IDs for bootstrapping
                             weights=associated_weights,
-                            n_bootstrap=1000
+                            n_bootstrap=10
                         )
 
                         # Plot calibration curve
@@ -1067,7 +1060,7 @@ def main():
                             difference_status = "Not significant" if ci_contains_zero else "Significant"
 
                             # Print results
-                            print(f"Difference in {covariate} between {group_with_max_count} and {subgroup}: {subgroups[subgroup]['inter_group_reg_metrics'][metric]['mean']:.3f} "
+                            print(f"Difference in {covariate} between {group_with_max_count} and {subgroup} for {metric}: {subgroups[subgroup]['inter_group_reg_metrics'][metric]['mean']:.3f} "
                                 f"(95% CI: {subgroups[subgroup]['inter_group_reg_metrics'][metric]['ci_lower']:.3f}–{subgroups[subgroup]['inter_group_reg_metrics'][metric]['ci_upper']:.3f}) "
                                 f"Significance: {difference_status}")
 
