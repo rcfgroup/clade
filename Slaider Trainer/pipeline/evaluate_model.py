@@ -722,11 +722,13 @@ def main():
                 subgroups = {
                     '>=65': {
                         'mask': cluster['covariates']['age'] >= 65, # Tensor
-                        'count': torch.sum(cluster['covariates']['age'] >= 65).item() # int
+                        'count': torch.sum(cluster['covariates']['age'] >= 65).item(), # int
+                        'num_label': 0
                     },
                     '<65': {
                         'mask': cluster['covariates']['age'] < 65, # Tensor
-                        'count': torch.sum(cluster['covariates']['age'] < 65).item() # int
+                        'count': torch.sum(cluster['covariates']['age'] < 65).item(), # int
+                        'num_label': 1
                     }
                     }   
                 subgroups['>=65']['task_agg_patients'] = task_agg_patients[subgroups['>=65']['mask'].numpy()] # Numpy array
@@ -735,22 +737,27 @@ def main():
                     subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']] # Tensor
                     subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']] # Tensor
                     subgroups['>=65']['task_agg_chaos'] = task_agg_chaos[subgroups['>=65']['mask']] # Tensor
+                    subgroups['>=65']['adverse_count'] = torch.sum(subgroups['>=65']['task_agg_labels'] == 1).item() # int
                     subgroups['<65']['task_agg_pass'] = task_agg_pass[subgroups['<65']['mask']] # Tensor
                     subgroups['<65']['task_agg_labels'] = task_agg_labels[subgroups['<65']['mask']] # Tensor
                     subgroups['<65']['task_agg_chaos'] = task_agg_chaos[subgroups['<65']['mask']] # Tensor
-
+                    subgroups['<65']['adverse_count'] = torch.sum(subgroups['<65']['task_agg_labels'] == 1).item() # int
+                
                 # Covariates to be balanced
                 balance_covariates = [cov for cov in ['gender', 'morbidity', 'init_ews', 'insurance', 'status', 'race'] if cov in cluster['covariates']] 
+
             elif covariate == 'gender':
                 # Gender subgroups
                 subgroups = {
                     'male': {
                         'mask': cluster['covariates']['gender'] == 2, # Tensor (2 is the code for male from the preprocessing stage)
-                        'count': torch.sum(cluster['covariates']['gender'] == 2).item() # int
+                        'count': torch.sum(cluster['covariates']['gender'] == 2).item(), # int
+                        'num_label': 0
                     },
                     'female': {
                         'mask': cluster['covariates']['gender'] == 1, # Tensor (1 is the code for female from the preprocessing stage)
-                        'count': torch.sum(cluster['covariates']['gender'] == 1).item() # int
+                        'count': torch.sum(cluster['covariates']['gender'] == 1).item(), # int
+                        'num_label': 1
                     }
                     }
                 subgroups['male']['task_agg_patients'] = task_agg_patients[subgroups['male']['mask'].numpy()] # Numpy array
@@ -759,12 +766,15 @@ def main():
                     subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']] # Tensor
                     subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']] # Tensor
                     subgroups['male']['task_agg_chaos'] = task_agg_chaos[subgroups['male']['mask']] # Tensor
+                    subgroups['male']['adverse_count'] = torch.sum(subgroups['male']['task_agg_labels'] == 1).item() # int
                     subgroups['female']['task_agg_pass'] = task_agg_pass[subgroups['female']['mask']] # Tensor
                     subgroups['female']['task_agg_labels'] = task_agg_labels[subgroups['female']['mask']] # Tensor
                     subgroups['female']['task_agg_chaos'] = task_agg_chaos[subgroups['female']['mask']] # Tensor
+                    subgroups['female']['adverse_count'] = torch.sum(subgroups['female']['task_agg_labels'] == 1).item() # int
 
                 # Covariates to be balanced
                 balance_covariates = [cov for cov in ['age', 'morbidity', 'init_ews', 'insurance', 'status', 'race'] if cov in cluster['covariates']] 
+
             elif covariate == 'race':
                 # Ethnicity subgroups
                 # Create ethnicity subgroups with minimum acceptable statistical size
@@ -776,7 +786,7 @@ def main():
                 # Store in subgroups
                 subgroups = {}
                 
-                for subgroup_name, subgroup_info in ethnicity_subgroups.items():
+                for race_group_idx, (subgroup_name, subgroup_info) in enumerate(ethnicity_subgroups.items()):
                     if args.task != 'los':
                         subgroups[subgroup_name] = {
                             'mask': subgroup_info['mask'], # Tensor
@@ -785,34 +795,94 @@ def main():
                             'task_agg_chaos': task_agg_chaos[subgroup_info['mask']], # Tensor
                             'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
                             'codes': subgroup_info['codes'],  # Original ethnicity codes in this group (list)
-                            'count': subgroup_info['count'] # int
+                            'count': subgroup_info['count'], # int
+                            'num_label': race_group_idx #int
                         }
+                        subgroups[subgroup_name]['adverse_count'] = torch.sum(subgroups[subgroup_name]['task_agg_labels'] == 1).item() # int
                     else:
                         subgroups[subgroup_name] = {
                             'mask': subgroup_info['mask'], # Tensor
                             'codes': subgroup_info['codes'], # Original ethnicity codes in this group (list)
                             'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
-                            'count': subgroup_info['count'] # int
+                            'count': subgroup_info['count'], # int
+                            'num_label': race_group_idx # int
                         }
 
                 # Covariates to be balanced
                 balance_covariates = [cov for cov in ['gender', 'age', 'init_ews', 'morbidity', 'insurance', 'status'] if cov in cluster['covariates']] 
 
-            # Delete statistically insignificant subgroups and determine majority group
-            max_count = 0
-            group_with_max_count = None
+            # Delete statistically insignificant subgroups
             subgroups = {
                 k: v for k, v in subgroups.items()
                 if v['count'] >= MIN_SIGNIFICANT_FIGURE and
-                (args.task == 'los' or torch.sum(v['task_agg_labels'] == 1).item() >= MIN_SIGNIFICANT_POSITIVE)
+                (args.task == 'los' or v['adverse_count'] >= MIN_SIGNIFICANT_POSITIVE)
             }
+
+            # Create covariate array and balance covariates matrix for propensity
+            covariate_array = []
+            b_covariates = []
+            max_count = 0
+            group_with_max_count = None
             for subgroup in subgroups.keys():
+                # Record majority subgroup
                 if subgroups[subgroup]['count'] > max_count:
                     max_count = subgroups[subgroup]['count']
                     group_with_max_count = subgroup
 
-            # Generate covariate arrays
-            covariate_array = cluster['covariates'][covariate].numpy() # Comparison covariate array
+                # Append subgroup share of covariate instances
+                covariate_array.extend([subgroups[subgroup]['num_label']] * torch.sum(subgroups[subgroup]['mask']).item())
+
+                # Append new balance covariates in standardized feature format
+                b_covariates_columns = []
+                for b_cov in balance_covariates:
+                    # 1. Get the balance covariate array from the original tensor
+                    b_cov_array = cluster['covariates'][b_cov][subgroups[subgroup]['mask']].numpy()
+
+                    # 2. Standardize the balance covariate by normalization (if non-categorical) or one-hot encoding (if categorical)
+                    if eval_dataset['metadata']['static_features']['info'][b_cov]['is_categorical']:
+                        # np.eye creates an identity matrix; indexing it performs the encoding
+                        num_classes = eval_dataset['metadata']['static_features']['info'][b_cov]['categ_max'] - eval_dataset['metadata']['static_features']['info'][b_cov]['categ_min'] + 1    
+                        b_cov_array = b_cov_array.astype(int) # Convert to int for the identity indexing to work            
+                        b_cov_array = np.eye(num_classes)[b_cov_array]
+                    else:
+                        # Normalize
+                        b_cov_array = ((b_cov_array-np.mean(b_cov_array)) / np.std(b_cov_array)).reshape(-1, 1)
+                    
+                    # 3. Add to a stack list
+                    b_covariates_columns.append(b_cov_array)
+
+                # Final stack: result will be (N_unique_patient_stays, length of balance covariates)
+                b_covariates.append(np.column_stack(b_covariates_columns))  
+
+            # Stacking numpy arrays for propensity analysis
+            covariate_array = np.array(covariate_array) 
+            b_covariates = np.vstack(b_covariates)
+
+            # Generate IPW weights
+            ipw_result = generate_ipw_weights_multigroup(
+                group_indicator=covariate_array,
+                covariates=b_covariates,
+                truncate_percentile=99
+            )
+
+            print(f"IPW weights generated for {ipw_result['n_patients']} patient admissions across {ipw_result['n_groups']} groups")
+            #print(f"Group counts: {ipw_result['group_counts']}")
+            #print(f"Group prevalences: {ipw_result['group_prevalences']}")
+            #print(f"Truncation applied: {ipw_result['truncated']} (limit={ipw_result['truncation_limit']:.3f})")
+
+            balance_result = check_covariate_balance_multigroup(
+                group_indicator=covariate_array,
+                covariates=b_covariates,
+                covariate_names=balance_covariates,
+                weights=ipw_result['weights']
+            )
+
+            #print("\nCovariate Balance (Pairwise):")
+            #print(balance_result['summary_table'].to_string(index=False))
+            print(f"Balanced after weighting (all |SMD| < 0.1): {balance_result['balanced']}")
+         
+            """
+            # Create the array of balancing covariates for propensity calculation
             b_covariates_columns = []
             for b_cov in balance_covariates:
                 # 1. Get the balance covariate array from the original tensor
@@ -1077,6 +1147,6 @@ def main():
                             json.dump(subgroup_results, f, indent=2, default=convert_to_serializable)
             else:
                 print(f'{covariate} analysis is not possible because less than two subgroups have significant distributions.')
-            
+            """
 if __name__ == '__main__':
     main()

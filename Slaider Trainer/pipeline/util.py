@@ -1953,7 +1953,8 @@ def generate_ipw_weights(subgroup_indicator, covariates, truncate_percentile=99)
         'truncation_limit': truncation_limit,
         'n_patients': len(weights),
         'n_group_0': (subgroup_indicator == 0).sum(),
-        'n_group_1': (subgroup_indicator == 1).sum()
+        'n_group_1': (subgroup_indicator == 1).sum(),
+        'n_groups': 2
     }
 
 def generate_ipw_weights_multigroup(group_indicator, covariates, truncate_percentile=99):
