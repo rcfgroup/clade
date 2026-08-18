@@ -1879,7 +1879,7 @@ def generate_ipw_weights(subgroup_indicator, covariates, truncate_percentile=99)
     """
     Generate Inverse Probability Weights (IPW) for subgroup fairness analysis.
     
-    For each patient, computes:
+    For each patient admission, computes:
         w = P(group=k) / P(group=k | X_p)
     
     Where:
@@ -1888,15 +1888,14 @@ def generate_ipw_weights(subgroup_indicator, covariates, truncate_percentile=99)
     
     Args:
         subgroup_indicator (np.ndarray): Binary array (0 or 1) indicating subgroup membership
-        covariates (np.ndarray): 2D array of confounding variables (n_patients × n_features)
+        covariates (np.ndarray): 2D array of confounding variables (n_patient_admissions × n_features)
         truncate_percentile (float): Percentile threshold for truncation (default: 99)
     
     Returns:
         dict: Contains:
-            - weights (np.ndarray): IPW weights for each patient
+            - weights (np.ndarray): IPW weights for each patient admission
             - truncated (bool): Whether truncation was applied
             - propensity_scores (np.ndarray): Raw propensity scores
-            - prevalence (float): Marginal probability P(group=1)
             - truncation_limit (float): Upper bound used for truncation
     
     Developer:
@@ -1949,12 +1948,7 @@ def generate_ipw_weights(subgroup_indicator, covariates, truncate_percentile=99)
         'weights': weights,
         'truncated': truncated,
         'propensity_scores': propensity_scores,
-        'prevalence': prevalence,
-        'truncation_limit': truncation_limit,
-        'n_patients': len(weights),
-        'n_group_0': (subgroup_indicator == 0).sum(),
-        'n_group_1': (subgroup_indicator == 1).sum(),
-        'n_groups': 2
+        'truncation_limit': truncation_limit
     }
 
 def generate_ipw_weights_multigroup(group_indicator, covariates, truncate_percentile=99):
@@ -1962,20 +1956,19 @@ def generate_ipw_weights_multigroup(group_indicator, covariates, truncate_percen
     Generate Inverse Probability Weights (IPW) for subgroup fairness analysis
     with MULTIPLE groups (>2).
     
-    For each patient belonging to group k:
+    For each patient admission belonging to group k:
         w = P(group = k) / P(group = k | X_p)
     
     Args:
         group_indicator (np.ndarray): Integer array with values 0, 1, 2, ..., K-1
-        covariates (np.ndarray): 2D array of confounding variables (n_patients × n_features)
+        covariates (np.ndarray): 2D array of confounding variables (n_patient_admissions × n_features)
         truncate_percentile (float): Percentile threshold for truncation (default: 99)
     
     Returns:
         dict: Contains:
             - weights (np.ndarray): IPW weights for each patient
             - truncated (bool): Whether truncation was applied
-            - propensity_scores (np.ndarray): Raw multinomial propensity scores (n_patients × n_groups)
-            - group_prevalences (dict): Marginal probability P(group=k) for each group
+            - propensity_scores (np.ndarray): Raw multinomial propensity scores (n_patient_admissions × n_groups)
             - truncation_limit (float): Upper bound used for truncation
     
     Developer:
@@ -2033,12 +2026,7 @@ def generate_ipw_weights_multigroup(group_indicator, covariates, truncate_percen
         'weights': weights,
         'truncated': truncated,
         'propensity_scores': propensity_scores,
-        'group_prevalences': group_prevalences,
-        'unique_groups': unique_groups.tolist(),
-        'n_groups': n_groups,
-        'truncation_limit': truncation_limit,
-        'n_patients': n_patients,
-        'group_counts': {k: (group_indicator == k).sum() for k in unique_groups}
+        'truncation_limit': truncation_limit
     }
 
 def check_covariate_balance_multigroup(group_indicator, covariates, covariate_names=None, weights=None, threshold=0.1):

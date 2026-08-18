@@ -254,6 +254,7 @@ def main():
     _, first_indices = np.unique(cluster['episode_order'].numpy(), 
             return_index=True)
     task_agg_patients = np.array(cluster['sub_id'])[first_indices]             # Aggregated patient IDs per stay
+    task_agg_stay_order = np.unique(cluster['episode_order'].numpy())          # Aggregated episode orders
     
     # =============== Execute evaluation here ==================
     # ============== Overal Cluster Evaluation =================
@@ -722,17 +723,17 @@ def main():
                 subgroups = {
                     '>=65': {
                         'mask': cluster['covariates']['age'] >= 65, # Tensor
-                        'count': torch.sum(cluster['covariates']['age'] >= 65).item(), # int
-                        'num_label': 0
+                        'count': torch.sum(cluster['covariates']['age'] >= 65).item() # int
                     },
                     '<65': {
                         'mask': cluster['covariates']['age'] < 65, # Tensor
-                        'count': torch.sum(cluster['covariates']['age'] < 65).item(), # int
-                        'num_label': 1
+                        'count': torch.sum(cluster['covariates']['age'] < 65).item() # int
                     }
                     }   
                 subgroups['>=65']['task_agg_patients'] = task_agg_patients[subgroups['>=65']['mask'].numpy()] # Numpy array
                 subgroups['<65']['task_agg_patients'] = task_agg_patients[subgroups['<65']['mask'].numpy()] # Numpy array
+                subgroups['>=65']['task_agg_stay_order'] = task_agg_stay_order[subgroups['>=65']['mask'].numpy()] # Numpy array
+                subgroups['<65']['task_agg_stay_order'] = task_agg_stay_order[subgroups['<65']['mask'].numpy()] # Numpy array
                 if args.task != 'los':
                     subgroups['>=65']['task_agg_pass'] = task_agg_pass[subgroups['>=65']['mask']] # Tensor
                     subgroups['>=65']['task_agg_labels'] = task_agg_labels[subgroups['>=65']['mask']] # Tensor
@@ -751,17 +752,17 @@ def main():
                 subgroups = {
                     'male': {
                         'mask': cluster['covariates']['gender'] == 2, # Tensor (2 is the code for male from the preprocessing stage)
-                        'count': torch.sum(cluster['covariates']['gender'] == 2).item(), # int
-                        'num_label': 0
+                        'count': torch.sum(cluster['covariates']['gender'] == 2).item() # int
                     },
                     'female': {
                         'mask': cluster['covariates']['gender'] == 1, # Tensor (1 is the code for female from the preprocessing stage)
-                        'count': torch.sum(cluster['covariates']['gender'] == 1).item(), # int
-                        'num_label': 1
+                        'count': torch.sum(cluster['covariates']['gender'] == 1).item() # int
                     }
                     }
                 subgroups['male']['task_agg_patients'] = task_agg_patients[subgroups['male']['mask'].numpy()] # Numpy array
                 subgroups['female']['task_agg_patients'] = task_agg_patients[subgroups['female']['mask'].numpy()] # Numpy array
+                subgroups['male']['task_agg_stay_order'] = task_agg_stay_order[subgroups['male']['mask'].numpy()] # Numpy array
+                subgroups['female']['task_agg_stay_order'] = task_agg_stay_order[subgroups['female']['mask'].numpy()] # Numpy array
                 if args.task != 'los':
                     subgroups['male']['task_agg_pass'] = task_agg_pass[subgroups['male']['mask']] # Tensor
                     subgroups['male']['task_agg_labels'] = task_agg_labels[subgroups['male']['mask']] # Tensor
@@ -777,7 +778,7 @@ def main():
 
             elif covariate == 'race':
                 # Ethnicity subgroups
-                # Create ethnicity subgroups with minimum acceptable statistical size
+                # Create ethnicity subgroups with minimum acceptable statistical size, minorities are grouped together
                 ethnicity_subgroups, ethnicity_mapping = create_ethnicity_subgroups(
                     cluster['covariates']['race'], 
                     min_group_size=MIN_SIGNIFICANT_FIGURE
@@ -786,7 +787,7 @@ def main():
                 # Store in subgroups
                 subgroups = {}
                 
-                for race_group_idx, (subgroup_name, subgroup_info) in enumerate(ethnicity_subgroups.items()):
+                for subgroup_name, subgroup_info in ethnicity_subgroups.items():
                     if args.task != 'los':
                         subgroups[subgroup_name] = {
                             'mask': subgroup_info['mask'], # Tensor
@@ -794,9 +795,9 @@ def main():
                             'task_agg_labels': task_agg_labels[subgroup_info['mask']], # Tensor
                             'task_agg_chaos': task_agg_chaos[subgroup_info['mask']], # Tensor
                             'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
+                            'task_agg_stay_order': task_agg_stay_order[subgroup_info['mask'].numpy()], # numpy array
                             'codes': subgroup_info['codes'],  # Original ethnicity codes in this group (list)
-                            'count': subgroup_info['count'], # int
-                            'num_label': race_group_idx #int
+                            'count': subgroup_info['count'] # int
                         }
                         subgroups[subgroup_name]['adverse_count'] = torch.sum(subgroups[subgroup_name]['task_agg_labels'] == 1).item() # int
                     else:
@@ -804,8 +805,8 @@ def main():
                             'mask': subgroup_info['mask'], # Tensor
                             'codes': subgroup_info['codes'], # Original ethnicity codes in this group (list)
                             'task_agg_patients': task_agg_patients[subgroup_info['mask'].numpy()], # numpy array
-                            'count': subgroup_info['count'], # int
-                            'num_label': race_group_idx # int
+                            'task_agg_stay_order': task_agg_stay_order[subgroup_info['mask'].numpy()], # numpy array
+                            'count': subgroup_info['count'] # int
                         }
 
                 # Covariates to be balanced
@@ -823,12 +824,15 @@ def main():
             b_covariates = []
             max_count = 0
             group_with_max_count = None
-            for subgroup in subgroups.keys():
+            for subgroup_idx, subgroup in enumerate(subgroups.keys()):
                 # Record majority subgroup
                 if subgroups[subgroup]['count'] > max_count:
                     max_count = subgroups[subgroup]['count']
                     group_with_max_count = subgroup
 
+                # Add a numerical label to each subgroup, which will later be used for propensity logistic regression
+                subgroups[subgroup]['num_label'] = subgroup_idx
+                
                 # Append subgroup share of covariate instances
                 covariate_array.extend([subgroups[subgroup]['num_label']] * torch.sum(subgroups[subgroup]['mask']).item())
 
@@ -865,11 +869,8 @@ def main():
                 truncate_percentile=99
             )
 
-            print(f"IPW weights generated for {ipw_result['n_patients']} patient admissions across {ipw_result['n_groups']} groups")
-            #print(f"Group counts: {ipw_result['group_counts']}")
-            #print(f"Group prevalences: {ipw_result['group_prevalences']}")
-            #print(f"Truncation applied: {ipw_result['truncated']} (limit={ipw_result['truncation_limit']:.3f})")
-
+            print(f"IPW weights generated for {ipw_result['weights'].shape[0]} patient admissions across {np.unique(covariate_array).shape[0]} groups for the {covariate} covariate")
+            
             balance_result = check_covariate_balance_multigroup(
                 group_indicator=covariate_array,
                 covariates=b_covariates,
@@ -877,57 +878,14 @@ def main():
                 weights=ipw_result['weights']
             )
 
-            #print("\nCovariate Balance (Pairwise):")
-            #print(balance_result['summary_table'].to_string(index=False))
-            print(f"Balanced after weighting (all |SMD| < 0.1): {balance_result['balanced']}")
-         
-            """
-            # Create the array of balancing covariates for propensity calculation
-            b_covariates_columns = []
-            for b_cov in balance_covariates:
-                # 1. Get the balance covariate array from the original tensor
-                b_cov_array = cluster['covariates'][b_cov].numpy()
+            print("\nCovariate Balance (Pairwise):")
+            print(f"Balanced after weighting for {covariate} (all |SMD| < 0.1): {balance_result['balanced']}")
 
-                # 2. Standardize the balance covariate by normalization (if non-categorical) or one-hot encoding (if categorical)
-                if eval_dataset['metadata']['static_features']['info'][b_cov]['is_categorical']:
-                    # np.eye creates an identity matrix; indexing it performs the encoding
-                    num_classes = eval_dataset['metadata']['static_features']['info'][b_cov]['categ_max'] - eval_dataset['metadata']['static_features']['info'][b_cov]['categ_min'] + 1    
-                    b_cov_array = b_cov_array.astype(int) # Convert to int for the identity indexing to work            
-                    b_cov_array = np.eye(num_classes)[b_cov_array]
-                else:
-                    # Normalize
-                    b_cov_array = ((b_cov_array-np.mean(b_cov_array)) / np.std(b_cov_array)).reshape(-1, 1)
-                
-                # 3. Add to a stack list
-                b_covariates_columns.append(b_cov_array)
+            # Add IPW weights to the subgroups dictionary
+            for subgroup in subgroups.keys():
+                subgroups[subgroup]['weights'] = ipw_result['weights'][covariate_array==subgroups[subgroup]['num_label']]
 
-            # Final stack: result will be (N_unique_patients, length of balance covariates)
-            b_covariates = np.column_stack(b_covariates_columns)
-
-            # Generate IPW weights
-            ipw_result = generate_ipw_weights_multigroup(
-                group_indicator=covariate_array,
-                covariates=b_covariates,
-                truncate_percentile=99
-            )
-
-            print(f"IPW weights generated for {ipw_result['n_patients']} patients across {ipw_result['n_groups']} groups")
-            print(f"Group counts: {ipw_result['group_counts']}")
-            print(f"Group prevalences: {ipw_result['group_prevalences']}")
-            print(f"Truncation applied: {ipw_result['truncated']} (limit={ipw_result['truncation_limit']:.3f})")
-
-            # Check covariate balance for all pairs
-            balance_result = check_covariate_balance_multigroup(
-                group_indicator=covariate_array,
-                covariates=b_covariates,
-                covariate_names=balance_covariates,
-                weights=ipw_result['weights']
-            )
-
-            #print("\nCovariate Balance (Pairwise):")
-            #print(balance_result['summary_table'].to_string(index=False))
-            print(f"Balanced after weighting (all |SMD| < 0.1): {balance_result['balanced']}")
-
+            # Analysis
             # Proceed with analysis only if there are at least two subgroups
             if len(subgroups.keys()) > 1:
 
@@ -943,17 +901,19 @@ def main():
                         # Print which race codes belong to which subgroups in case of merging and ethnicity subgroup comparison
                         if covariate == 'race':
                             print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
-
-                        # Determine subgroup propensity weights
-                        subgroup_weights_per_stay = ipw_result['weights'][subgroups[subgroup]['mask']]
                             
                         print(f'extracting discrimination metrics for {subgroup} group...')
                         subgroups[subgroup]['disc_metrics'] = compute_discrimination_metrics_with_rubin(
-                            subgroups[subgroup]['task_agg_pass'], subgroups[subgroup]['task_agg_labels'], subgroups[subgroup]['task_agg_chaos'], subgroups[subgroup]['task_agg_patients'], weights=subgroup_weights_per_stay, n_subsamples=100
+                            subgroups[subgroup]['task_agg_pass'], subgroups[subgroup]['task_agg_labels'], subgroups[subgroup]['task_agg_chaos'], subgroups[subgroup]['task_agg_patients'], weights=subgroups[subgroup]['weights'], n_subsamples=100
                         )
 
                     # Comparison of current subgroup with majority group
                     for subgroup in subgroups.keys():
+                        # Exclude the majority subgroup from the analysis
+                        if subgroup == group_with_max_count:
+                            continue
+
+                        # Compute performance degradation/enhancement for the minority subgroups
                         subgroups[subgroup]['inter_group_disc_metrics'] = {}
                         for metric in subgroups[subgroup]['disc_metrics'].keys():
                             est_maj = subgroups[group_with_max_count]['disc_metrics'][metric]['estimate']
@@ -1002,44 +962,44 @@ def main():
                         if covariate == 'race':
                             print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
 
-                        # Determine subgroup propensity weights
-                        subgroup_weights_per_stay = ipw_result['weights'][subgroups[subgroup]['mask']]
-
                         print(f'extracting calibration metrics for {subgroup} group...')
 
-                        # Convert tensors to numpy
-                        all_ids_np = sub_id_tensor.numpy()
-                        all_preds_np = cluster['predictions'].numpy()
+                        # Dynamic predictions associated with members of the subgroup
+                        all_ep_order_np = cluster['episode_order'].numpy()
                         all_labels_np = cluster['labels'][task_key].numpy()
+                        all_preds_np = cluster['predictions'].numpy()
+                        all_sub_id_np = sub_id_tensor.numpy()
                         all_critical_np = cluster['critical'].numpy()
 
-                        # Associated attributes
-                        unique_subgroup_patients = subgroups[subgroup]['task_agg_patients'] # numpy array
-                        associated_idx = np.isin(all_ids_np, unique_subgroup_patients) # numpy array
-                        associated_patients = all_ids_np[associated_idx] # numpy array
-                        associated_predictions = all_preds_np[associated_idx] # numpy array
-                        associated_labels = all_labels_np[associated_idx] # numpy array
-                        associated_criticality = all_critical_np[associated_idx] # numpy array
-                        weight_df = pd.DataFrame({
-                            'patient_id': unique_subgroup_patients,
-                            'weight': subgroup_weights_per_stay
-                        }) # Create DataFrame for lookup
-                        pred_df = pd.DataFrame({
-                            'patient_id': associated_patients
-                        }) # Map weights to predictions
-                        associated_weights = pred_df.merge(weight_df, on='patient_id', how='left')['weight'].values # Merge to get associated weights 
+                        associated_idx = np.isin(
+                                    all_ep_order_np,
+                                    subgroups[subgroup]['task_agg_stay_order']
+                                )
+
+                        associated_labels = all_labels_np[associated_idx]
+                        associated_predictions = all_preds_np[associated_idx]  
+                        associated_patients = all_sub_id_np[associated_idx]  
+                        associated_stay_orders = all_ep_order_np[associated_idx]   
+
+                        # Expand stay-level weights to prediction level
+                        # Map stay ID -> stay-level weight
+                        weight_lookup = dict(zip(subgroups[subgroup]['task_agg_stay_order'], subgroups[subgroup]['weights']))
+                        associated_weights = np.array([
+                            weight_lookup[stay_id]
+                            for stay_id in associated_stay_orders
+                        ])    
                         
                         subgroups[subgroup]['calib_metrics'] = evaluate_calibration(
                             labels=associated_labels,
                             predictions=associated_predictions,
                             patient_ids=associated_patients,  # Patient IDs for bootstrapping
                             weights=associated_weights,
-                            n_bootstrap=10
+                            n_bootstrap=100
                         )
 
                         # Plot calibration curve
-                        plot_calibration_curve(subgroups[subgroup]['calib_metrics']['point_estimates'], 
-                                            save_path=os.path.join(args.result_dir, args.dataset, f'subgroup_reliability_curve_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_{covariate}_{subgroup}.png'))
+                        #plot_calibration_curve(subgroups[subgroup]['calib_metrics']['point_estimates'], 
+                        #                    save_path=os.path.join(args.result_dir, args.dataset, f'subgroup_reliability_curve_{dataset_internal_marker}_{args.model}_{config['ID']}_{args.task}_{covariate}_{subgroup}.png'))
 
                     # Save results
                     for subgroup in subgroups.keys():
@@ -1047,11 +1007,15 @@ def main():
                             subgroup_results = {
                                 'count': subgroups[subgroup]['count'],
                                 'disc_metrics': subgroups[subgroup]['disc_metrics'],
-                                'inter_group_disc_metrics': subgroups[subgroup]['inter_group_disc_metrics'],
                                 'calib_metrics': subgroups[subgroup]['calib_metrics']
                             }
+
+                            if subgroup != group_with_max_count:
+                                subgroup_results['inter_group_disc_metrics'] = subgroups[subgroup]['inter_group_disc_metrics']
+
                             if covariate == 'race':
                                 subgroup_results['codes'] = subgroups[subgroup]['codes']
+
                             json.dump(subgroup_results, f, indent=2, default=convert_to_serializable)
                 else:
                     # Regression
@@ -1065,42 +1029,49 @@ def main():
                         if covariate == 'race':
                             print(f"Majority group refers to ethnic groups {subgroups[group_with_max_count]['codes']} and current minority group refers to ethnic groups {subgroups[subgroup]['codes']}")
 
-                        # Determine subgroup propensity weights
-                        subgroup_weights_per_stay = ipw_result['weights'][subgroups[subgroup]['mask']]
-
                         print(f'extracting regression metrics for {subgroup} group...')
 
-                        # Convert tensors to numpy
-                        all_ids_np = sub_id_tensor.numpy()
-                        all_preds_np = cluster['predictions'].numpy()
+                        # Dynamic predictions associated with members of the subgroup
+                        all_ep_order_np = cluster['episode_order'].numpy()
                         all_labels_np = cluster['labels'][task_key].numpy()
-                        all_critical_np = cluster['critical'].numpy()
+                        all_preds_np = cluster['predictions'].numpy()
+                        all_sub_id_np = sub_id_tensor.numpy()
 
-                        # Associated attributes
-                        unique_subgroup_patients = subgroups[subgroup]['task_agg_patients'] # numpy array
-                        associated_idx = np.isin(all_ids_np, unique_subgroup_patients) # numpy array
-                        associated_patients = all_ids_np[associated_idx] # numpy array
-                        associated_predictions = all_preds_np[associated_idx] # numpy array
-                        associated_labels = all_labels_np[associated_idx] # numpy array
-                        associated_criticality = all_critical_np[associated_idx] # numpy array
-                        weight_df = pd.DataFrame({
-                            'patient_id': unique_subgroup_patients,
-                            'weight': subgroup_weights_per_stay
-                        }) # Create DataFrame for lookup
-                        pred_df = pd.DataFrame({
-                            'patient_id': associated_patients
-                        }) # Map weights to predictions
-                        associated_weights = pred_df.merge(weight_df, on='patient_id', how='left')['weight'].values # Merge to get associated weights
+                        associated_idx = np.isin(
+                                    all_ep_order_np,
+                                    subgroups[subgroup]['task_agg_stay_order']
+                                )
+
+                        associated_labels = all_labels_np[associated_idx]
+                        associated_predictions = all_preds_np[associated_idx]  
+                        associated_patients = all_sub_id_np[associated_idx]  
+                        associated_stay_orders = all_ep_order_np[associated_idx]   
+
+                        # Expand stay-level weights to prediction level
+                        # Map stay ID -> stay-level weight
+                        weight_lookup = dict(zip(subgroups[subgroup]['task_agg_stay_order'], subgroups[subgroup]['weights']))
+                        associated_weights = np.array([
+                            weight_lookup[stay_id]
+                            for stay_id in associated_stay_orders
+                        ])
                         
                         subgroups[subgroup]['reg_metrics'] = compute_length_of_stay_metrics(predictions=associated_predictions, labels=associated_labels, patient_ids=associated_patients, weights=associated_weights)
                         print_length_of_stay_report(subgroups[subgroup]['reg_metrics'], cluster_name=subgroup)
 
                     # Comparison of current subgroup with majority group
                     for subgroup in subgroups.keys():
+                        # Exclude the majority subgroup from the analysis
+                        if subgroup == group_with_max_count:
+                            continue
+                            
                         subgroups[subgroup]['inter_group_reg_metrics'] = {}
                         for metric in subgroups[subgroup]['reg_metrics']['bootstrap'].keys():
                             majority = subgroups[group_with_max_count]['reg_metrics']['bootstrap'][metric]
                             minority = subgroups[subgroup]['reg_metrics']['bootstrap'][metric]
+
+                            # Skip metadata entries such as n_bootstrap_success
+                            if not isinstance(majority, dict) or not isinstance(minority, dict):
+                                continue
 
                             mean_maj = majority['mean']
                             mean_min = minority['mean']
@@ -1139,14 +1110,18 @@ def main():
                         with open(os.path.join(args.result_dir, args.dataset, f'subgroup_{subgroup}_{args.model}_{config['ID']}_{args.task}_reg.json'), 'w') as f:
                             subgroup_results = {
                                 'count': subgroups[subgroup]['count'],
-                                'reg_metrics': subgroups[subgroup]['reg_metrics'],
-                                'inter_group_reg_metrics': subgroups[subgroup]['inter_group_reg_metrics']
+                                'reg_metrics': subgroups[subgroup]['reg_metrics']
                             }
+
+                            if subgroup != group_with_max_count:
+                                subgroup_results['inter_group_reg_metrics'] = subgroups[subgroup]['inter_group_reg_metrics']
+
                             if covariate == 'race':
                                 subgroup_results['codes'] = subgroups[subgroup]['codes']
+
                             json.dump(subgroup_results, f, indent=2, default=convert_to_serializable)
             else:
                 print(f'{covariate} analysis is not possible because less than two subgroups have significant distributions.')
-            """
+                
 if __name__ == '__main__':
     main()
