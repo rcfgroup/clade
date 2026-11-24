@@ -35,7 +35,7 @@ parser.add_argument('output_path', type=str,
 
 # Optional arguments with default values
 parser.add_argument('--event_tables', '-e', type=str, nargs='+',
-                   default=['icu/outputevents.csv', 'icu/chartevents.csv', 'hosp/labevents.csv'],
+                   default=['icu/chartevents.csv'],
                    help='Clinical event tables to process. Can specify multiple tables.')
 
 # Parse arguments, ignoring any unrecognized options (useful for integration)
@@ -79,10 +79,11 @@ stays = filter_admissions_on_nb_icustays(stays, max_nb_stays=np.inf)
 stays = filter_stays_on_age(stays)
 
 # Identify patients who died in ICU (or 30 days after) and those who did not by assigning a mortality label (true or false)
-stays = add_inunit_mortality_to_icustays(stays, post_duration=30)
+#stays = add_inunit_mortality_to_icustays(stays, post_duration=30)
 
 # Identify patients who died in Hospital and those who did not by assigning another mortality label (true or false)
-stays = add_inhospital_mortality(stays, post_duration=30, col_name='mortality_inhospital')
+stays = add_inhospital_mortality(stays, post_duration=30, col_name='mortality_post')
+stays = add_inhospital_mortality(stays, post_duration=0, col_name='mortality_inhospital')
 
 """
 Read and Preprocess diagnosis Files to produce diagnoses csv files and deterioration

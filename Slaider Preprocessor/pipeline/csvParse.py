@@ -946,19 +946,6 @@ def pneumonia_handler_using_admits_with_EWS(stays):
     respiratory_mask = stays['icd_code'].apply(contains_target_icd)
     filtered_stays = stays[respiratory_mask].copy()
 
-    # Compute respiratory deterioration based on three conditions
-    cond1 = (filtered_stays['deathtime'].notna()) & ((filtered_stays['deathtime']-pd.Timedelta(days=1)) <= filtered_stays['admittime']) # Death within 24 hours
-    cond2 = (filtered_stays['init_ews'].astype(int)<=6) & (filtered_stays.mortality_inhospital) # Non critical initial state but eventual death
-    cond3 = (filtered_stays['icd_code'].str.strip().str.upper().str.replace('.', '').str.contains('I46', na=False)) # Cardiac arrest instance
-
-    # Deterioration label assigned
-    deterioration_mask = (cond1) | (cond2) | (cond3) # Deterioration boolean mask
-    cardiac_mask = cond3                             # Cardiac arrest boolean mask
-    filtered_stays['deterioration'] = 0
-    filtered_stays['arrest'] = 0
-    filtered_stays.loc[deterioration_mask, 'deterioration'] = 1
-    filtered_stays.loc[cardiac_mask, 'arrest'] = 1
-
     # Data quality checks and logging
     print(f"INFO: Successfully filtered hospital admissions based on particular diagnoses")
     
@@ -1001,22 +988,6 @@ def pneumonia_handler_using_stays_and_diagnoses(stays, diagnoses):
     filtered_stays = filtered_stays.merge(diagnoses, how='inner',
                                         left_on=['subject_id', 'hadm_id'], 
                                         right_on=['subject_id', 'hadm_id'])
-
-    # Compute respiratory deterioration based on three conditions
-    cond1 = (filtered_stays['deathtime'].notna()) & ((filtered_stays['deathtime']-pd.Timedelta(days=1)) <= filtered_stays['admittime']) # Death within 24 hours
-    if 'dod' in filtered_stays.columns:
-        cond1 = cond1 | ((filtered_stays['dod'].notna()) & ((filtered_stays['dod']-pd.Timedelta(days=1)) <= filtered_stays['admittime'])) # Special case if DOD column exists
-    hosp_admits_with_nc_diagnoses = filtered_stays.loc[(~filtered_stays['icd_code'].isin(critical_diagnoses_icd9)) & (~filtered_stays['icd_code'].str.startswith(tuple(critical_diagnoses_icd10))) & \
-        (filtered_stays['seq_num'] == 1), 'hadm_id'] # Hospital admissions with no critical diagnoses
-    non_critical_initial_diagnosis = filtered_stays['hadm_id'].isin(hosp_admits_with_nc_diagnoses)
-    cond2 = ((filtered_stays['admission_type'].isin(non_critical_admissions)) & (filtered_stays['mortality_inhospital'])) | \
-    ((filtered_stays['admission_type'].isin(critical_admissions)) & (filtered_stays['mortality_inhospital']) & (non_critical_initial_diagnosis)) # Non critical initial state but eventual death
-    hosp_admits_with_cardiac_arrest = filtered_stays.loc[(filtered_stays['icd_code'].isin(cardiac_arrest_diagnoses)) \
-        , 'hadm_id'] # Hospital admissions with cardiac arrests incident
-    cond3 = filtered_stays['hadm_id'].isin(hosp_admits_with_cardiac_arrest) # Cardiac arrest incident during hospitalization
-    deterioration_mask = (cond1) | (cond2) | (cond3) # Deterioration boolean mask
-    filtered_stays['deterioration'] = 0
-    filtered_stays.loc[deterioration_mask, 'deterioration'] = 1
 
     # Data quality checks and logging
     print(f"INFO: Successfully filtered hospital admissions based on particular diagnoses")
@@ -1098,10 +1069,29 @@ def break_up_stays_by_subject(stays, output_path, subjects=None):
             subject_stays = stays[stays['subject_id'] == subject_id].copy()
             subject_stays = subject_stays.sort_values(by='intime')  # Chronological order
 
-            # Add the number of previous hospital admissions as a feature
-            hosp_change = (subject_stays['hadm_id'] != subject_stays['hadm_id'].shift()).astype(int)
-            hosp_change.iloc[0] = 0  # Hospital admission change event yields 1 at change index
-            subject_stays['prev_admit'] = np.cumsum(hosp_change!=0)
+            # Add the number of previous hospital admissions within the last 365 days
+            # Count each hospital admission only once, regardless of ICU stays or diagnoses
+            unique_admissions = (
+                subject_stays[['hadm_id', 'admittime']]
+                .drop_duplicates(subset='hadm_id')
+                .sort_values('admittime')
+            )
+
+            def count_recent_admissions(row, df):
+                # Get admissions before the current one
+                previous = df[df['admittime'] < row['admittime']]
+
+                # Count those within the preceding 365 days
+                within_year = previous[
+                    previous['admittime'] > (row['admittime'] - pd.Timedelta(days=365))
+                ]
+
+                return np.log1p(len(within_year))
+
+            subject_stays['prev_admit'] = subject_stays.apply(
+                lambda row: count_recent_admissions(row, unique_admissions),
+                axis=1
+            )
 
             # Adjust age based on anchor year
             subject_stays['age'] = subject_stays['age'] + (subject_stays['admittime'].dt.year - subject_stays['anchor_year'])

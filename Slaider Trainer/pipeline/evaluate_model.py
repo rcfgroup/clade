@@ -50,6 +50,66 @@ def dynamic_progress(current, total, width=50):
     sys.stdout.write(f'\rProgress: |{bar}| {percent:.1%} ({current}/{total})')
     sys.stdout.flush()
 
+def calculate_evaluated_dataset_stats(cluster, task_key):
+    """Describe the actual evaluated stays and patients, not preprocessing totals."""
+    order = cluster['episode_order'].detach().cpu().numpy()
+    patients = np.asarray(cluster['sub_id'])
+    unique_stays, first_idx = np.unique(order, return_index=True)
+    # The last sample in each stay supplies its final outcome and LOS target.
+    final_idx = np.array([np.flatnonzero(order == stay)[-1] for stay in unique_stays])
+    stay_patients = patients[first_idx]
+    stats = {
+        'n_patients': int(np.unique(stay_patients).size),
+        'n_admissions': int(len(unique_stays)),
+        'n_prediction_samples': int(len(order)),
+        'admissions_per_patient': {
+            'mean': float(len(unique_stays) / np.unique(stay_patients).size),
+            'patients_with_multiple_admissions': int(np.sum(np.unique(stay_patients, return_counts=True)[1] > 1))
+        },
+        'static_features': {},
+        'outcomes': {}
+    }
+    for name, values in cluster['features']['static'].items():
+        x = values.detach().cpu().numpy().reshape(-1)
+        if len(x) != len(unique_stays):
+            continue
+        finite = x[np.isfinite(x)]
+        if name in ('race', 'gender', 'insurance', 'language', 'status'):
+            codes, counts = np.unique(finite, return_counts=True)
+            stats['static_features'][name] = {
+                'counts_by_code': {str(int(k)) if float(k).is_integer() else str(k): int(v) for k, v in zip(codes, counts)},
+                'missing': int(len(x) - len(finite))
+            }
+        else:
+            stats['static_features'][name] = {
+                'mean': float(np.mean(finite)) if finite.size else None,
+                'std': float(np.std(finite, ddof=1)) if finite.size > 1 else None,
+                'missing': int(len(x) - len(finite))
+            }
+            if name == 'age':
+                stats['static_features'][name]['age_groups'] = {
+                    '<65': int(np.sum(finite < 65)),
+                    '65-80': int(np.sum((finite >= 65) & (finite <= 80))),
+                    '>80': int(np.sum(finite > 80))
+                }
+    if 'y_m' in cluster['labels']:
+        y = cluster['labels']['y_m'].detach().cpu().numpy()[final_idx]
+        stats['outcomes']['mortality'] = {
+            'positive_admissions': int(np.sum(y == 1)),
+            'negative_admissions': int(np.sum(y == 0)),
+            'admission_positive_rate': float(np.mean(y == 1))
+        }
+    if 'y_los' in cluster['labels']:
+        # Remaining LOS is not total LOS; reconstruct from the first prediction
+        # and final observation only when sampling starts at admission. Report
+        # sampled duration separately instead of assuming that.
+        stats['outcomes']['remaining_los_hours_at_first_sample'] = {
+            'mean': float(np.mean(cluster['labels']['y_los'].detach().cpu().numpy()[first_idx])),
+            'note': 'Remaining LOS at first available prediction; not necessarily total hospital LOS.'
+        }
+    return stats
+
+
 def main():
     """
     Main Script
@@ -119,8 +179,6 @@ def main():
     # Initialize the cluster
     if args.task == 'mortality':
         task_key = 'y_m'
-    elif args.task == 'deterioration':
-        task_key = 'y_d'
     elif args.task == 'los':
         task_key = 'y_los'
 
@@ -144,12 +202,6 @@ def main():
         # Add cluster covariate variables for subgroup analysis later
         if 'covariates' not in cluster:
             cluster['covariates'] = {item: None for item in ['morbidity', 'age', 'gender', 'init_ews', 'race'] if item in eval_dataset['features']['static'].keys()} # Subgroup covariates
-
-        # Evaluation prerequisites check
-        if (('cardiac arrest' not in eval_dataset['metadata']['labels']['names']) or ('mortality' not in eval_dataset['metadata']['labels']['names'])) and args.task == 'deterioration':
-            raise ValueError(
-                f"Cardiac arrest and mortality labels must be present in case of deterioration assessment."
-            )
 
         # Compatibility checks
         # Label compatibility check
@@ -256,24 +308,25 @@ def main():
     task_agg_patients = np.array(cluster['sub_id'])[first_indices]             # Aggregated patient IDs per stay
     task_agg_stay_order = np.unique(cluster['episode_order'].numpy())          # Aggregated episode orders
     
+    # Recalculate descriptive statistics after withdrawn/filtered stays are excluded.
+    evaluated_stats = calculate_evaluated_dataset_stats(cluster, task_key)
+    os.makedirs(os.path.join(args.result_dir, args.dataset), exist_ok=True)
+    evaluated_stats_path = os.path.join(
+        args.result_dir, args.dataset,
+        f'evaluated_dataset_stats_{dataset_internal_marker}_{args.model}_{config["ID"]}_{args.task}.json'
+    )
+    with open(evaluated_stats_path, 'w') as f:
+        json.dump(evaluated_stats, f, indent=2)
+    print(f'Evaluated cohort statistics saved to {evaluated_stats_path}')
+
     # =============== Execute evaluation here ==================
     # ============== Overal Cluster Evaluation =================
 
     # Sample size check
     MIN_SIGNIFICANT_FIGURE = 2000  # Minimum required number of patients in the cluster
     MIN_SIGNIFICANT_POSITIVE = 200 # Minimum required number of positive cases in the cluster
-    if cluster['stats']['outcome']['subjects']['count'] < MIN_SIGNIFICANT_FIGURE or (args.task != 'los' and cluster['stats']['outcome'][args.task]['count'] < MIN_SIGNIFICANT_POSITIVE):
+    if evaluated_stats['n_patients'] < MIN_SIGNIFICANT_FIGURE or (args.task != 'los' and evaluated_stats['outcomes']['mortality']['positive_admissions'] < MIN_SIGNIFICANT_POSITIVE):
         print('Error: the cluster is not large enough to produce statistically reliable results.')
-        sys.exit(1)
-
-    # Initial EWS existence check
-    if 'init_ews' not in cluster['features']['static'].keys():
-        print('Error: the cluster does not contain initial EWS recorded for stays. Analysis not possible..')
-        sys.exit(1)
-
-    # EWS existence check
-    if 'ews' not in cluster['features']['dynamic'].keys():
-        print('Error: the cluster does not contain EWS recorded for stays. Analysis not possible..')
         sys.exit(1)
 
     # Output generation
@@ -335,7 +388,7 @@ def main():
                         #hours_before_event_2 = 12.0
 
                         # Maximum duration of sustained high risk in survival profiles
-                        max_sustained_high_risk_duration = 6.0 
+                        max_sustained_high_risk_duration = 24.0 
 
                     # Label critical intervention period in the cluster data
                     # Associated bins
@@ -365,69 +418,12 @@ def main():
                     task_agg_labels[order] = int(stay_mortality_outcome)
                     cluster['critical'][b1:episode_end] = 1.0
 
-            elif args.task == 'deterioration':
-                # Deterioration outcome for stay (bool: False->negative, True->positive)
-                # CHANGE nOTE: the idea of deterioration evaluaction is going to sac'd in favor of a unified risk score and evaluation of particular deterioration cases (ventilation, switch to ICU, etc.)
-                # CHANGE nOTE: the old definition of deterioration should be richer (ventilation, switch to ICU, etc.) and more focused on instantaneous deterioration periods
-                stay_deterioration_outcome = torch.round(cluster['labels']['y_d'][bool_idx][0]).item() == 1.0
-
-                # Identify stay outcome based on sample outcome and EWS
-                if (not stay_deterioration_outcome) or (stay_bins_num * model_sample_time < 24.0):
-                    # Criticality spans the entirity of short or non-deteriorated stays
-                    cluster['critical'][bool_idx] = 1.0
-
-                    # Aggregate stay outcomes
-                    # For short or not deteriorated stays: predictions must consistently align with threshold requirements
-                    task_agg_pass[order] = int(soft_threshold_decision((cluster['predictions'][bool_idx]).numpy(), is_deteriorated=stay_deterioration_outcome, threshold=model_metadata['tau']))
-                    task_agg_labels[order] = int(stay_deterioration_outcome)
-                else:
-                    # Compute critical timings
-                    # In deterioration, a critical time window starts with high EWS or assumed to start around first 1/3 of stay
-                    high_ews_indices = torch.nonzero(cluster['features']['dynamic']['ews'][bool_idx] >= 5)
-                    if len(high_ews_indices) > 0:
-                        b1 = episode_start + high_ews_indices[0].item()
-                    else:
-                        b1 = episode_start + int(stay_bins_num/3)   # No high EWS → no deterioration onset detected using standard clinical means
-
-                    # Compute pass label for critical period
-                    # For deterioration, we might have hybrid labels (as in deteriorated then stabilized)
-                    positive_outcome_period = torch.nonzero((cluster['labels']['y_d'] == 1.0) & bool_idx).squeeze()
-                    negative_outcome_period = torch.nonzero((cluster['labels']['y_d'] == 0.0) & bool_idx).squeeze() # For mixed deterioration profile, also compute stabilization period
-
-                    if len(positive_outcome_period) > 0:
-                        # The deterioration prediction must be consistently above threshold for the positive outcome period
-                        critical_pass_positive = soft_threshold_decision((cluster['predictions'][positive_outcome_period]).numpy(), is_deteriorated=True, threshold=model_metadata['tau'])
-                    else:
-                        critical_pass_positive = True
-
-                    if len(negative_outcome_period) * model_sample_time >= 5:
-                        # Assume stability period is meaningful only if at least 5 hours have passed since stabilization confirmation
-                        # The stability period must be consistently below threshold for the stabilization period
-                        critical_pass_negative = soft_threshold_decision((cluster['predictions'][negative_outcome_period]).numpy(), is_deteriorated=False, threshold=model_metadata['tau'])
-                    else:
-                        critical_pass_negative = True
-
-                    # Pass during critical period is governed by success in both deteriorated and stability profiles
-                    critical_pass = critical_pass_positive and critical_pass_negative
-
-                    # Compute pass label for non-critical period
-                    if b1 > episode_start:
-                        # Consecutive predictions must be correlated with no frequent probability jumps within any 24 hour durations
-                        # Otherwise, the model is chaotic
-                        non_critical_pass = not chaos_detection((cluster['predictions'][episode_start:b1]).numpy(), sample_time_hours=model_sample_time)
-                    else:
-                        non_critical_pass = True
-
-                    task_agg_pass[order] = int(critical_pass and non_critical_pass)
-                    task_agg_labels[order] = int(stay_deterioration_outcome)
-                    cluster['critical'][b1:episode_end] = 1.0
-
             # Check if the model was chaotic during the stay (rejected from a clinical perspective, can't contribute to FP and FN)
             task_agg_chaos[order] = int(chaos_detection((cluster['predictions'][bool_idx]).numpy(), sample_time_hours=model_sample_time))
             
             # Increment order
             order+=1
-        """
+    
         # Compute metrics
         # Use Rubin's rules for within-patient correlation
         print("\n" + "="*60)
@@ -709,7 +705,7 @@ def main():
                         # Save results
                         with open(os.path.join(external_data_dir, external_file), 'w') as f:
                             json.dump(external_data, f, indent=2, default=convert_to_serializable)
- """
+ 
     # =============== Sub-Group Analysis ===============
 
     # Limit sub-group analysis to external datasets only
@@ -818,6 +814,14 @@ def main():
                 if v['count'] >= MIN_SIGNIFICANT_FIGURE and
                 (args.task == 'los' or v['adverse_count'] >= MIN_SIGNIFICANT_POSITIVE)
             }
+
+            # Skip subgroup analysis if fewer than two groups meet the criteria
+            if len(subgroups) < 2:
+                print(
+                    f"Skipping {covariate} subgroup analysis: "
+                    f"only {len(subgroups)} subgroup(s) meet the statistical requirements."
+                )
+                continue
 
             # Create covariate array and balance covariates matrix for propensity
             covariate_array = []
@@ -1122,6 +1126,6 @@ def main():
                             json.dump(subgroup_results, f, indent=2, default=convert_to_serializable)
             else:
                 print(f'{covariate} analysis is not possible because less than two subgroups have significant distributions.')
-                
+
 if __name__ == '__main__':
     main()

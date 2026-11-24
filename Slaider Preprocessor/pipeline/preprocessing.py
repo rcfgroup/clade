@@ -218,6 +218,28 @@ def transform_gender(gender_series):
         lambda s: g_map[s.upper()] if s.upper() in g_map else g_map['OTHER']
     )}
 
+def map_ethnicity(value):
+    """
+    Standardize US ethnicity labels using substring matching.
+    Unknown or missing values are mapped to 'UNKNOWN'.
+    """
+    if pd.isna(value):
+        return 'UNKNOWN'
+
+    value = str(value).strip().upper()
+
+    # Check exact matches first
+    mapping = e_map['US>Global_numeric']
+
+    if value in mapping:
+        return value
+
+    # Match recognized categories within longer strings
+    for category in mapping:
+        if category and category in value:
+            return category
+
+    return 'UNKNOWN'
 
 def transform_ethnicity(ethnicity_series, classif_sys):
     """
@@ -307,7 +329,7 @@ def transform_insurance(insurance_series, classif_country):
     def aggregate_insurance(insurance_str):
         return insurance_str.replace('-', ' ').upper()
     
-    insurance_series = insurance_series.apply(aggregate_insurance)
+    insurance_series = insurance_series.fillna('').astype(str).apply(aggregate_insurance)
     
     # Map values with fallback to OTHER
     return {'Insurance': insurance_series.fillna('').apply(
@@ -349,12 +371,20 @@ def transform_language(language_series):
     def aggregate_language(language_str):
         return language_str.replace('?', '').upper()
     
-    lanuage_series = language_series.apply(aggregate_language)
-    
-    # Map values with fallback to OTHER
-    return {'Language': language_series.fillna('').apply(
-        lambda s: l_map[s] if s in l_map else l_map['OTHER']
-    )}
+    # Standardize language labels
+    language_series = (
+        language_series
+        .fillna('')
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .str.replace('?', '', regex=False)
+    )
+
+    # Encode language categories
+    return {
+        'Language': language_series.map(l_map).fillna(l_map['OTHER']).astype(int)
+    }
 
 
 def transform_status(status_series):
@@ -422,7 +452,7 @@ def assemble_episodic_data(stays, classif_sys):
         raise TypeError("assemble_episodic_data(): Stays must be pandas DataFrames")
     
     # Check for required columns in stays
-    required_stays_columns = ['hadm_id', 'subject_id', 'age', 'mortality', 'deterioration', 'gender', 'race', 'prev_admit', 'arrest', 'init_ews']
+    required_stays_columns = ['hadm_id', 'subject_id', 'age', 'mortality', 'gender', 'race', 'prev_admit']
     missing_stays = [col for col in required_stays_columns if col not in stays.columns]
     if missing_stays:
         raise KeyError(f"assemble_episodic_data(): Missing required columns in stays: {missing_stays}")
@@ -435,11 +465,9 @@ def assemble_episodic_data(stays, classif_sys):
         'Previous': stays.prev_admit,
         'Age': stays.age, 
         'Length of Hosp Stay': length_of_hospital_stay,
-        'Mortality': stays.mortality,
-        'Deterioration': stays.deterioration,
-        'Arrest': stays.arrest,
-        'Init_ews': stays.init_ews
+        'Mortality': stays.mortality
     }
+
     if 'stay_id' in stays.columns:
         data['Icustay'] = stays.stay_id
     if 'mortality_post' in stays.columns:
@@ -460,10 +488,6 @@ def assemble_episodic_data(stays, classif_sys):
     if 'marital_status' in stays.columns:
         data.update(transform_status(stays.marital_status))
     
-    # Initialize missing clinical measurements
-    #data['Height'] = np.nan
-    #data['Weight'] = np.nan
-    
     # Create DataFrame and set index
     if 'Icustay' in data:
         data = pd.DataFrame(data).set_index('Icustay')
@@ -473,7 +497,7 @@ def assemble_episodic_data(stays, classif_sys):
     # Define your desired column order
     desired_order = ['Hospstay', 'Subject', 'Previous', 'Ethnicity', 'Gender', 'Age', 'Insurance', 
                 'Language', 'Status', 'Height', 'Weight', 'Length of Hosp Stay', 
-                'Length of ICU Stay', 'Mortality', 'Mortality_post', 'Deterioration', 'Arrest', 'Init_ews', 'Time_till_measure']
+                'Length of ICU Stay', 'Mortality', 'Mortality_post', 'Time_till_measure']
 
     # Filter to only include columns that exist in the DataFrame
     existing_columns = [col for col in desired_order if col in data.columns]

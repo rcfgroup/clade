@@ -82,8 +82,6 @@ capai_stats = {
         'subjects': {'count': {'train': 0, 'test': 0}},
         'mortality': {'count': {'train': 0, 'test': 0}},
         'mortality_post': {'count': {'train': 0, 'test': 0}},
-        'deterioration': {'count': {'train': 0, 'test': 0}},
-        'arrest': {'count': {'train': 0, 'test': 0}},
         'los': {'count': {'train': {}, 'test': {}}}
     }
 }
@@ -153,12 +151,6 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         
         if stays['mortality_post'].iloc[-1]:
             capai_stats['outcome']['mortality_post']['count'][subset]+=1  # Mortalities (30 days post-discharge)
-
-        if stays['deterioration'].iloc[-1]:
-            capai_stats['outcome']['deterioration']['count'][subset]+=1  # Deteriorations
-
-        if stays['arrest'].iloc[-1]:
-            capai_stats['outcome']['arrest']['count'][subset]+=1  # Deteriorations due to cardiac arrest
 
         capai_stats['categorical static']['race']['count'][subset][stays['race'].iloc[-1]]+=1  # Races
 

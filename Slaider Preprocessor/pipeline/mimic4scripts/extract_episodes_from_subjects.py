@@ -9,7 +9,7 @@ The code breaks up per-subject data into separate episodes (pertaining to ICU st
 
 Time series of events are stored in {SUBJECT_ID}/episode{#}_timeseries.csv (where # counts distinct episodes) 
 
-Episode-level information (patient age, gender, incurance, language, marital status, ethnicity, height, weight) and outcomes (mortality, deterioration, and hospital length of stay) are stored in {SUBJECT_ID}/episode{#}.csv. 
+Episode-level information (patient age, gender, incurance, language, marital status, ethnicity, height, weight) and outcomes (mortality and hospital length of stay) are stored in {SUBJECT_ID}/episode{#}.csv. 
 
 The original code was written in Python 2 and adapted by the reviewer into Python 3.
 
@@ -27,7 +27,7 @@ from pipeline.subject import read_stays, read_diagnoses, read_events, get_events
     add_hours_elapsed_to_events
 from pipeline.subject import convert_events_to_timeseries, get_first_valid_from_timeseries
 from pipeline.preprocessing import read_itemid_to_variable_map, map_itemids_to_variables, clean_events, remove_outliers_for_variable, read_variable_ranges
-from pipeline.preprocessing import assemble_episodic_data, get_race_codes
+from pipeline.preprocessing import assemble_episodic_data, get_race_codes, map_ethnicity
 from pipeline.util import ClinicalDataStandardizer, calculate_mews_score, calculate_mews_for_dataframe
 import numpy as np
 import pandas as pd
@@ -76,6 +76,12 @@ Variable Mapping and Processing
 # Extract mappings from the variable map file
 var_map = read_itemid_to_variable_map(args.variable_map_file)                                                          # Map item IDs in MIMIC-IV to actual test/measurement name (ex: blood test)
 variables = var_map.variable.unique()                                                                                  # The list of unique variables (test/measurement names) in the mapping file
+
+with open(args.normalizer_config_file) as f:
+    config = json.load(f)
+
+channel_info = {}
+
 var_range = read_variable_ranges(args.reference_range_file)                                                            # Measurement ranges
 
 """
@@ -87,19 +93,48 @@ df_test_or_not = pd.read_csv(os.path.join(os.path.dirname(__file__), '../resourc
     names=['patient_id', 'value'])
 race_codes = get_race_codes(args.category_sys)
 
-# Create dataset statistics dictionaries
-readmit_num = {'train': 0, 'test': 0}                                                                                   # Number of readmissions
-sub_num = {'train': 0, 'test': 0}                                                                                       # Number of subjects
-gender_num = {'train': {'male': 0, 'female': 0, 'other': 0},
-'test': {'male': 0, 'female': 0, 'other': 0}}                                                                           # Number of patients in each gender category
-age_num = {'train': {'<65': 0, '65-80': 0, '>80': 0},
-'test': {'<65': 0, '65-80': 0, '>80': 0}}                                                                               # Number of patients in different age groups
-mortality_num = {'train': 0, 'test': 0}                                                                                 # Number of mortalities
-deterioration_num = {'train': 0, 'test': 0}                                                                             # Number of deterioration cases
-race_num = {key: 0 for key in race_codes}                                                                               # Number of patients in each race category 
-los_num = {}                                                                                                            # Number of patients in each length of stay category
-measurement_stats = {'train': {'age': {'sum': 0, 'num_reads': 0}, 'los': {'sum': 0, 'num_reads': 0}},
-'test': {'age': {'sum': 0, 'num_reads': 0}, 'los': {'sum': 0, 'num_reads': 0}}}                                         # This dictionary can be used to get means and variances of different vital signs
+# CAP-AI-compatible dataset statistics
+mimic4_stats = {
+    'categorical static': {
+        'race': {
+            'count': {
+                'train': {key: 0 for key in race_codes},
+                'test': {key: 0 for key in race_codes}
+            }
+        },
+        'gender': {
+            'count': {
+                'train': {'male': 0, 'female': 0, 'other': 0},
+                'test': {'male': 0, 'female': 0, 'other': 0}
+            }
+        }
+    },
+    'continuous static': {
+        'prev_admits': {'count': {'train': 0, 'test': 0}},
+        'age': {
+            'count': {
+                'train': {'<65': 0, '65-80': 0, '>80': 0},
+                'test': {'<65': 0, '65-80': 0, '>80': 0}
+            },
+            'mean': {'train': None, 'test': None},
+            'sigma': {'train': None, 'test': None}
+        },
+        'time_since_arrival_in_hosp_mins': {
+            'mean': {'train': None, 'test': None},
+            'sigma': {'train': None, 'test': None}
+        }
+    },
+    'outcome': {
+        'subjects': {'count': {'train': 0, 'test': 0}},
+        'mortality': {'count': {'train': 0, 'test': 0}},
+        'mortality_post': {'count': {'train': 0, 'test': 0}},
+        'los': {'count': {'train': {}, 'test': {}}}
+    }
+}
+
+age_values = {'train': [], 'test': []}
+wait_values = {'train': [], 'test': []}
+
 
 # Loop over subject directories
 for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting episode-based files'):
@@ -122,6 +157,9 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         stays = read_stays(os.path.join(args.subjects_root_path, subject_dir))   
         events = read_events(os.path.join(args.subjects_root_path, subject_dir))
 
+        # Standardize ethnicity labels before counting and episode generation
+        stays['race'] = stays['race'].apply(map_ethnicity)
+
         # Assign dataset subset
         subset = 'train'
         subset_validity = df_test_or_not.loc[df_test_or_not['patient_id'] == subject_id, 'value'].any() == \
@@ -130,49 +168,7 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
             if df_test_or_not.loc[df_test_or_not['patient_id'] == subject_id, 'value'].any():
                 subset = 'test'
         else:
-           raise Exception 
-
-        # Increment counters (consider last stay if readmitted)
-        sub_num[subset]+=1  # Subject numbers
-
-        if len(stays)>1:
-            readmit_num[subset]+=1  # Readmissions
-
-        if (stays['gender']=='M').all():
-            gender_num[subset]['male']+=1
-        elif (stays['gender']=='F').all():
-            gender_num[subset]['female']+=1
-        else:
-            gender_num[subset]['other']+=1  # Genders
-
-        if (stays['age'].iloc[-1]<65):
-            age_num[subset]['<65']+=1
-        elif (stays['age'].iloc[-1]>=65) and (stays['age'].iloc[-1]<=80):
-            age_num[subset]['65-80']+=1
-        else:
-            age_num[subset]['>80']+=1  # Ages
-
-        measurement_stats[subset]['age']['sum']+=float(stays['age'].iloc[-1])
-        measurement_stats[subset]['age']['num_reads']+=1
-
-        if stays['mortality'].iloc[-1]:
-            mortality_num[subset]+=1  # Mortalities
-
-        if stays['deterioration'].iloc[-1]:
-            deterioration_num[subset]+=1  # Deteriorations
-
-        race_num[stays['race'].iloc[-1]]+=1  # Races
-
-        los_days = int((stays['dischtime'].iloc[-1] - stays['admittime'].iloc[-1]).total_seconds() / (24 * 3600.0))
-        bucket_key = f"{los_days}-{los_days+1}"
-        if subset not in los_num:
-            los_num[subset] = {}
-        if bucket_key not in los_num[subset]:
-            los_num[subset][bucket_key] = 0
-        los_num[subset][bucket_key]+=1  # LOS
-
-        measurement_stats[subset]['los']['sum']+=int((stays['dischtime'].iloc[-1] - stays['admittime'].iloc[-1]).total_seconds() / 3600.0)      # Here los is measured in HOURS!!
-        measurement_stats[subset]['los']['num_reads']+=1
+            raise Exception 
 
     except:
         # Raise  warning error if one of the subject's files can't be read properly
@@ -199,25 +195,20 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
     timeseries = convert_events_to_timeseries(events, variables=available_variables)
 
     # Add pulse pressure to features
-    timeseries['Pulse blood pressure'] = timeseries['Systolic blood pressure'] - timeseries['Diastolic blood pressure'] 
-
-    # Fill measurement statistics for the subject
-    for vital_sign in available_variables:
-        if vital_sign not in measurement_stats[subset]:
-            # Add new attricutes of not already there and fill with first subject data
-            measurement_stats[subset][vital_sign] = {}
-            measurement_stats[subset][vital_sign]['sum'] = float(timeseries[vital_sign].sum())
-            measurement_stats[subset][vital_sign]['num_reads'] = int(timeseries[vital_sign].count())
-        else:
-            # Increment for new subjects having the same attributes
-            measurement_stats[subset][vital_sign]['sum']+=float(timeseries[vital_sign].sum())
-            measurement_stats[subset][vital_sign]['num_reads']+=int(timeseries[vital_sign].count())
+    # Calculate pulse pressure only when both BP columns exist
+    if {'Systolic blood pressure', 'Diastolic blood pressure'}.issubset(timeseries.columns):
+        timeseries['Pulse blood pressure'] = (
+            timeseries['Systolic blood pressure']
+            - timeseries['Diastolic blood pressure']
+        )
 
     """
     Extracting separate episodes 
     """
 
-    # Loop over episodes/stays    
+    # Loop over episodes/stays   
+    retained_stay_indices = []
+    retained_wait_times = []
     for i in range(stays.shape[0]):
         # Get the stay variables
         stay_id = stays.stay_id.iloc[i]                                                                                # Stay ID
@@ -227,8 +218,19 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
 
         # Get the events associated with this stay
         episode = get_events_for_stay(timeseries, stay_id, intime, outtime)
-        if episode.shape[0] == 0:
-            # Skip this stay if not events are found for it
+
+        # Required vital signs for every ICU stay
+        required_variables = [
+            'Heart Rate',
+            'Temperature',
+            'Systolic blood pressure',
+            'Diastolic blood pressure',
+            'Respiratory rate',
+            'Oxygen saturation'
+        ]
+
+        # Skip stays without at least one valid measurement of every required vital sign
+        if episode.empty or not episode.reindex(columns=required_variables).notna().any().all():
             continue
 
         # Add Hours to the features
@@ -246,15 +248,42 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         columns_sorted = sorted(columns, key=(lambda x: "" if x == "Hours" else x))
         episode = episode[columns_sorted]
         episode = standardizer.discretize(episode, end=None)
-        episode['ews'] = calculate_mews_for_dataframe(episode, add_breakdown=False)
-        episode = standardizer.normalize(episode)
+
+        # Collect only channels included in successfully processed episodes
+        for med_var in episode.columns:
+            if med_var in ('Hours', 'ews', 'Weight', 'Height'):
+                continue
+
+            if med_var not in config['is_categorical_channel']:
+                raise KeyError(f"Missing channel configuration: {med_var}")
+
+            channel_info[med_var] = {
+                'is_categorical': config['is_categorical_channel'][med_var]
+            }
+
+            if config['is_categorical_channel'][med_var]:
+                values = config['possible_values'][med_var]
+
+                # Only numeric categorical codes are supported by this metadata format
+                try:
+                    channel_info[med_var]['categ_min'] = int(float(values[0]))
+                    channel_info[med_var]['categ_max'] = int(float(values[-1]))
+                except (ValueError, TypeError):
+                    raise ValueError(
+                        f"Categorical channel {med_var!r} has nonnumeric "
+                        f"categories: {values!r}. Check its actual encoding."
+                    )
+            else:
+                channel_info[med_var]['mean'] = None
+                channel_info[med_var]['sigma'] = None
         
         # Make "Hours" the df index, then add first measured height and weight to episodic data
         episode = episode.set_index('Hours').sort_index(axis=0)
-        if stay_id in episodic_data.index:
-            # Add weight and height to episodic characteristic data by using the stay ID key
-            episodic_data.loc[stay_id, 'Weight'] = get_first_valid_from_timeseries(episode, 'Weight')
-            episodic_data.loc[stay_id, 'Height'] = get_first_valid_from_timeseries(episode, 'Height')
+        #if stay_id in episodic_data.index:
+        #    # Add weight and height to episodic characteristic data by using the stay ID key
+        #    episodic_data.loc[stay_id, 'Weight'] = get_first_valid_from_timeseries(episode, 'Weight')
+        #    episodic_data.loc[stay_id, 'Height'] = get_first_valid_from_timeseries(episode, 'Height')
+        episode = episode.drop(columns=['Weight', 'Height'], errors='ignore')
 
         # Save episodic characteristic data to a csv file in the patient's directory
         episodic_data.loc[episodic_data.index == stay_id].to_csv(os.path.join(args.subjects_root_path, subject_dir,
@@ -265,12 +294,95 @@ for subject_dir in tqdm(os.listdir(args.subjects_root_path), desc='Extracting ep
         episode.to_csv(os.path.join(args.subjects_root_path, subject_dir, 'episode{}_timeseries.csv'.format(i+1)),
                        index_label='Hours')
 
+        retained_stay_indices.append(i)
+
+        valid_hours = pd.to_numeric(episode.index, errors='coerce')
+        valid_hours = valid_hours[np.isfinite(valid_hours)]
+
+        if len(valid_hours) > 0:
+            retained_wait_times.append(float(valid_hours.min()) * 60.0)
+
+
+    # Count only subjects with at least one retained ICU episode
+    if retained_stay_indices:
+        # Use the last retained ICU stay for subject-level attributes,
+        # consistent with CAP-AI's last-stay convention.
+        last_stay = stays.iloc[retained_stay_indices[-1]]
+
+        mimic4_stats['outcome']['subjects']['count'][subset] += 1
+
+        if len(retained_stay_indices) > 1:
+            mimic4_stats['continuous static']['prev_admits']['count'][subset] += 1
+
+        gender = last_stay['gender']
+        gender_key = 'male' if gender == 'M' else 'female' if gender == 'F' else 'other'
+        mimic4_stats['categorical static']['gender']['count'][subset][gender_key] += 1
+
+        age = float(last_stay['age'])
+        if np.isfinite(age):
+            age_key = '<65' if age < 65 else '65-80' if age <= 80 else '>80'
+            mimic4_stats['continuous static']['age']['count'][subset][age_key] += 1
+            age_values[subset].append(age)
+
+        if retained_wait_times:
+            wait_values[subset].append(retained_wait_times[-1])
+
+        if bool(last_stay['mortality']):
+            mimic4_stats['outcome']['mortality']['count'][subset] += 1
+
+        if 'mortality_post' in stays.columns and bool(last_stay['mortality_post']):
+            mimic4_stats['outcome']['mortality_post']['count'][subset] += 1
+
+        race = last_stay['race']
+        race_counts = mimic4_stats['categorical static']['race']['count'][subset]
+        if race not in race_counts:
+            raise ValueError(f"Unrecognized race category: {race!r}")
+        race_counts[race] += 1
+
+        los_days = int(
+            (last_stay['dischtime'] - last_stay['admittime']).total_seconds()
+            / (24 * 3600.0)
+        )
+        bucket_key = f"{los_days}-{los_days + 1}"
+        los_counts = mimic4_stats['outcome']['los']['count'][subset]
+        los_counts[bucket_key] = los_counts.get(bucket_key, 0) + 1
+
+
+channel_info_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '../../Task Datasets/MIMIC4')
+        )
+
+os.makedirs(channel_info_dir, exist_ok=True)
+
+channel_info_path = os.path.join(channel_info_dir, 'channel_info.json')
+
+with open(channel_info_path, 'w') as f:
+    json.dump(channel_info, f, indent=4)
+
+print(f"Saved channel metadata to: {channel_info_path}")
+
 # Print discretization/normalization statistics
 standardizer.print_statistics()
 
-# Save dataset statistic to an external file
-with open(args.dataset_stats, 'w') as f:
-    mimic4_data = {'sub_num': sub_num, 'readmit_num': readmit_num, 'gender_num': gender_num, 
-    'age_num': age_num, 'mortality_num': mortality_num, 'deterioration_num': deterioration_num, 
-    'race_num': race_num, 'los_num': los_num, 'measurement_stats': measurement_stats}
-    json.dump(mimic4_data, f)
+
+# Calculate age and hospital-arrival-time statistics
+for subset in ('train', 'test'):
+    for variable, values in (
+        ('age', age_values[subset]),
+        ('time_since_arrival_in_hosp_mins', wait_values[subset])
+    ):
+        if values:
+            mimic4_stats['continuous static'][variable]['mean'][subset] = float(
+                np.mean(values)
+            )
+            mimic4_stats['continuous static'][variable]['sigma'][subset] = float(
+                np.std(values, ddof=1) if len(values) > 1 else 0.0
+            )
+
+# Save using CAP-AI's stats.json structure
+stats_path = os.path.join(channel_info_dir, 'stats.json')
+
+with open(stats_path, 'w') as f:
+    json.dump(mimic4_stats, f, indent=4)
+
+print(f"Saved dataset statistics to: {stats_path}")

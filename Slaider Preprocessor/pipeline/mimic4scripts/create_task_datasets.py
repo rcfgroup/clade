@@ -93,7 +93,7 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6, n_hours=4)
                 language = label_df['Language'].iloc[0]
                 status = label_df['Status'].iloc[0]
                 mortality = int(label_df.iloc[0]["Mortality"])
-                deterioration = int(label_df.iloc[0]["Deterioration"])
+                mortality_post = int(label_df.iloc[0]["Mortality_post"])
                 
                 # Calculate hospital/ICU length of stay in hours (convert from days)
                 los_hosp = 24.0 * label_df.iloc[0]['Length of Hosp Stay']  # in hours
@@ -144,8 +144,8 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6, n_hours=4)
                 for t in sample_times:
                     # Calculate remaining length of stay from prediction time
                     remaining_los = los_hosp - t
-                    xty_triples.append((output_ts_filename, t, icustay, hospstay, previous, ethnicity, gender, age, 
-                    insurance, language, status, mortality, deterioration, remaining_los))
+                    xty_triples.append((output_ts_filename, t, patient, icustay, hospstay, previous, ethnicity, gender, age,
+                        insurance, language, status, mortality, mortality_post, remaining_los))
 
     # Print processing statistics
     print("Number of created samples:", len(xty_triples))
@@ -156,13 +156,25 @@ def process_partition(args, partition, shortest_length=0.0, eps=1e-6, n_hours=4)
     if partition == "test":
         xty_triples = sorted(xty_triples)
 
-    # Create listfile.csv containing all sample metadata with prediction times, mortality, deterioration and remaining LOS
+    # Create listfile.csv containing all sample metadata and prediction labels
     with open(os.path.join(output_dir, "listfile.csv"), "w") as listfile:
-        listfile.write('episode_file,timer,stay_id,hadm_id,prev_admit,race,gender,age,insurance,language,status,y_m,y_d,y_los\n')
-        for (x, t, icustay, hospstay, previous, ethnicity, gender, age, 
-                    insurance, language, status, mortality, deterioration, remaining_los) in xty_triples:
-            listfile.write('{},{:.6f},{},{},{},{},{},{},{},{},{},{:d},{:d},{:.6f}\n'.format(x, t, icustay, hospstay, previous, ethnicity, gender, age, 
-                    insurance, language, status, mortality, deterioration, remaining_los))
+
+        listfile.write(
+            'episode_file,timer,sub_id,stay_id,hadm_id,prev_admit,race,gender,age,'
+            'insurance,language,status,y_m,y_m_p,y_los\n'
+        )
+
+        for (x, t, patient, icustay, hospstay, previous, ethnicity, gender, age,
+            insurance, language, status, mortality, mortality_post,
+            remaining_los) in xty_triples:
+
+            listfile.write(
+                '{},{:.6f},{},{},{},{},{},{},{},{},{},{},{:d},{:d},{:.6f}\n'.format(
+                    x, t, patient, icustay, hospstay, previous, ethnicity, gender, age,
+                    insurance, language, status, mortality, mortality_post,
+                    remaining_los
+                )
+            )
 
 def main():
     """

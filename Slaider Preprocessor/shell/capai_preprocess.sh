@@ -3,7 +3,7 @@
 
 echo "Starting CAP-AI preprocessing..."
 python -m pipeline.capai_scripts.extract_subjects ./Raw\ Datasets/capai ./Preprocessed\ Datasets/CAPAI
-python -m pipeline.capai_scripts.extract_episodes_from_subjects ./Preprocessed\ Datasets/CAPAI --category_sys UK\>Local_numeric
+python -m pipeline.capai_scripts.extract_episodes_from_subjects ./Preprocessed\ Datasets/CAPAI --category_sys UK\>Global_numeric
 python -m pipeline.split_train_and_test ./Preprocessed\ Datasets/CAPAI
 python -m pipeline.capai_scripts.create_task_dataset ./Preprocessed\ Datasets/CAPAI ./Task\ Datasets/CAPAI/
 python -m pipeline.split_train_val ./Task\ Datasets/CAPAI/

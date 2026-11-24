@@ -75,9 +75,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
             'labels': 
             {
                 'y_m': [], # Mortality label
-                'y_d': [], # Deterioration label
-                'y_los': [], # Length-of-stay label
-                'arrest': [] # Arrest label
+                'y_los': []  # Length-of-stay label
             },
             'stats':
             {}
@@ -89,9 +87,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
             'labels': 
             {
                 'y_m': [],
-                'y_d': [],
-                'y_los': [],
-                'arrest': []
+                'y_los': []
             }
         }, 
         'test': 
@@ -101,9 +97,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
             'labels': 
             {
                 'y_m': [],
-                'y_d': [],
-                'y_los': [],
-                'arrest': []
+                'y_los': []
             },
             'stats':
             {}
@@ -173,7 +167,7 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
                 dataset_data['test']['sub_id'] = []      
 
                 # Labels
-                label_cols = ['y_m', 'y_d', 'y_los', 'arrest']                                                      # Include desired tasks/labels that are recognized by the csv file       
+                label_cols = ['y_m', 'y_los']                                                                       # Include desired tasks/labels that are recognized by the csv file       
 
                 # Demographic/static features
                 static_feature_cols = [feat for feat in list_file.columns if feat not in ['episode_file', 
@@ -216,14 +210,12 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
                         'info': channel_info
                     },
                     'labels': {
-                        'names': ['mortality', 'deterioration', 'los', 'cardiac arrest'],
+                        'names': ['mortality', 'los'],
                         'original_columns': label_cols,
                         'count': len(label_cols),
                         'tasks': {
                             'mortality': mortality_meta,
-                            'deterioration': 'Binary classification: patient deterioration (0=stable, 1=deteriorated)',
-                            'los': 'Regression: length of stay in hours',
-                            'cardiac arrest': 'Binary classification: patient cardiac arrest (0=no arrest, 1=arrest)'
+                            'los': 'Regression: length of stay in hours'
                         },
                         'description': 'Labels are flattened 1D tensors (one value per timepoint)'
                     },
@@ -255,25 +247,6 @@ def postprocess_to_torch_format(dataset, task_csv_dir, save_post_dir, post_morta
             # Merge dataframes to maintain order
             merged = pd.merge(dynamic_features_df.sort_values('Hours'), merged_static_label_df_episode, left_on='Hours', 
                 right_on='timer', how='inner').reset_index(drop=True)
-
-            # Relabeling to keep a realistic display of risks
-            if (merged['y_m'].iloc[0] == 0) and (merged['arrest'].iloc[0] == 1):
-                # Cardiac arrest happened, then survival: consider deterioration initially then stability
-                stable = merged['ews'] < 5
-                groups = (stable != stable.shift()).cumsum()                                                        # Time groups with homogeneous condition
-                last_recovery = merged[(stable) & (groups == groups.iloc[-1])]                                      # Exract last recovery group only if it counts directly toward discharge
-                stab_idx = None
-                if not last_recovery.empty:
-                    # Check if last recovery time group contains a 24h continuous period
-                    cond = last_recovery['ews'] < 5
-                    stable_24 = cond.rolling(24, min_periods=24).sum() == 24
-                    if stable_24.any():
-                        stab_idx = stable_24[stable_24].index[0]
-                merged['y_d'] = 1                                                                                   # Initialise labels
-                if stab_idx is not None:
-                    # Switch labels after stabilisation
-                    merged.loc[merged.index > stab_idx, 'y_d'] = 0
-
             merged = merged.drop(columns=['Hours', 'timer'])
 
             # Add to dictionary
@@ -565,8 +538,6 @@ def generate_predictions(cluster, model_name, model, model_metadata, config, dev
     # Map task to label key
     if config['task'] == 'mortality':
         label_key = 'y_m'
-    elif config['task'] == 'deterioration':
-        label_key = 'y_d'
     elif config['task'] == 'los':
         label_key = 'y_los'
     else:
@@ -1410,42 +1381,40 @@ def bootstrap_calibration_metrics(predictions, patient_ids, labels, weights=None
 
 
 def plot_calibration_curve(metrics, save_path=None):
-    """
-    Create reliability diagram with confidence bands.
-    
-    Args:
-        metrics: Output from compute_calibration_metrics or bootstrap_calibration_metrics
-        save_path: Optional path to save the figure
-
-    Developer:
-        Samer A. Mohamed
-    """
-    
+    """Publication-readable reliability diagram with confidence bands."""
     reliability_data = metrics['reliability_data'] if 'reliability_data' in metrics else metrics['point_estimates']['reliability_data']
-    
-    bin_pred_means = [b['pred_mean'] for b in reliability_data]
-    bin_true_means = [b['true_mean'] for b in reliability_data]
-    bin_lower = [b['lower'] for b in reliability_data]
-    bin_upper = [b['upper'] for b in reliability_data]
-    
-    plt.figure(figsize=(8, 8))
-    
-    # Perfect calibration line
-    plt.plot([0, 1], [0, 1], 'k--', label='Perfect calibration')
-    
-    # Reliability curve with confidence bands
-    plt.fill_between(bin_pred_means, bin_lower, bin_upper, alpha=0.3, color='gray', label='95% CI')
-    plt.plot(bin_pred_means, bin_true_means, 'b-o', markersize=6, linewidth=2, label='Model')
-    
-    plt.xlabel('Mean predicted probability')
-    plt.ylabel('Observed proportion')
-    plt.title('Reliability Diagram')
-    plt.legend(loc='best')
-    plt.grid(True, alpha=0.3)
-    
+    x = np.asarray([b['pred_mean'] for b in reliability_data], dtype=float)
+    y = np.asarray([b['true_mean'] for b in reliability_data], dtype=float)
+    lo = np.asarray([b['lower'] for b in reliability_data], dtype=float)
+    hi = np.asarray([b['upper'] for b in reliability_data], dtype=float)
+    valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(lo) & np.isfinite(hi)
+    x, y, lo, hi = x[valid], y[valid], lo[valid], hi[valid]
+    sort_idx = np.argsort(x)
+    x, y, lo, hi = x[sort_idx], y[sort_idx], lo[sort_idx], hi[sort_idx]
+
+    fig, ax = plt.subplots(figsize=(6.2, 6.0))
+    ax.plot([0, 1], [0, 1], '--', color='black', linewidth=2.0,
+            label='Perfect calibration', zorder=2)
+    ax.fill_between(x, lo, hi, color='#90A4AE', alpha=0.35,
+                    label='95% CI', zorder=1)
+    ax.plot(x, y, '-o', color='#155A9A', linewidth=2.8,
+            markersize=7, markeredgecolor='white', markeredgewidth=0.8,
+            label='Model', zorder=3)
+    ax.set(xlim=(0, 1), ylim=(0, 1))
+    ax.set_xticks(np.linspace(0, 1, 6))
+    ax.set_yticks(np.linspace(0, 1, 6))
+    ax.set_xlabel('Predicted probability', fontsize=16, fontweight='bold', labelpad=9)
+    ax.set_ylabel('Observed event rate', fontsize=16, fontweight='bold', labelpad=9)
+    ax.tick_params(axis='both', labelsize=14, width=1.4, length=6)
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.3)
+    ax.grid(alpha=0.18, linewidth=0.8)
+    ax.legend(fontsize=12, loc='upper left', frameon=True)
+    fig.tight_layout()
     if save_path:
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
-    plt.show()
+        fig.savefig(save_path, dpi=400, bbox_inches='tight')
+        fig.savefig(os.path.splitext(save_path)[0] + '.pdf', bbox_inches='tight')
+    plt.close(fig)
 
 
 def evaluate_calibration(labels, predictions, patient_ids=None, weights=None, n_bootstrap=1000):

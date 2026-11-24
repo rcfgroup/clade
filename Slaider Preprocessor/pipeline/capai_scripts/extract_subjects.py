@@ -187,15 +187,6 @@ events_SIO2['Oxygen supplement'] = events_SIO2['Oxygen supplement'].apply(
     lambda x: np.nan if pd.isna(x) else (0 if 'air' in str(x).lower() else 1)
 ).astype(float)                                                                                                             # Convert oxygen supplement to binary values instead of text
 
-# Extract initial EWS and add it to admissions
-init_ews_df = (events[events['ews'].notna()]
-               .groupby('hadm_id')
-               .agg(init_ews=('ews', 'first'),
-                    first_timestamp=('charttime', 'first'))
-               .reset_index()).drop('first_timestamp', axis=1)                                                              # Group by admission_id and take the first non-null EWS
-init_ews_df['init_ews'] = init_ews_df['init_ews'].astype(int)                                                               # Make sure initial EWS is integer
-admits = pd.merge(admits, init_ews_df, on='hadm_id', how='inner')                                                           # Merge initial EWS measurements into the original admissions file
-
 # Add time since arrival till first measurement to admissions
 admits = pd.merge(admits, time_since_arrival, on='hadm_id', how='left')
 
